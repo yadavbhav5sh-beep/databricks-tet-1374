@@ -1,0 +1,2 @@
+.databricks/*
+!.databricks/commit_outputs
