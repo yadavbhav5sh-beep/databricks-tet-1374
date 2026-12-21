@@ -1,0 +1,11 @@
+# Databricks App configuration (Task 12)
+# The endpoint name is configuration, not code: the app reads ENDPOINT_NAME
+# from this file and connects with the app's service principal (no tokens).
+command:
+  - streamlit
+  - run
+  - app.py
+
+env:
+  - name: ENDPOINT_NAME
+    value: "tet1374_travel_assistant"
