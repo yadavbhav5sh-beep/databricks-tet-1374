@@ -119,10 +119,34 @@ def _params_dict(params):
 
 
 def _extract(model_input, params):
-    """Normalise the input to (last_user_text, params dict)."""
+    """Normalise the input to (last_user_text, params dict).
+
+    NOTE: with a ChatAgent signature, mlflow's pyfunc schema enforcement
+    converts the request dict {"messages": [...], "custom_inputs": {...}}
+    into a ONE-ROW pandas DataFrame with 'messages' and 'custom_inputs'
+    columns BEFORE it reaches PythonModel.predict - handle that shape here
+    (both in local pyfunc.predict and inside the serving container)."""
     p = _params_dict(params)
     if isinstance(model_input, str):
         return model_input, p
+    # one-row DataFrame produced by pyfunc schema enforcement
+    if (
+        hasattr(model_input, "iloc")
+        and hasattr(model_input, "columns")
+        and len(model_input) == 1
+    ):
+        try:
+            row = model_input.iloc[0]
+            msgs = row.get("messages") if hasattr(row, "get") else None
+            ci = row.get("custom_inputs") if hasattr(row, "get") else None
+            if isinstance(ci, dict):
+                p.update(_params_dict(ci))
+            if isinstance(msgs, list) and msgs:
+                last = msgs[-1]
+                text = last.get("content") if isinstance(last, dict) else str(last)
+                return text or "", p
+        except Exception:
+            pass
     if isinstance(model_input, dict):
         p.update(_params_dict(model_input.get("custom_inputs")))
         p.update(_params_dict(model_input.get("params")))
