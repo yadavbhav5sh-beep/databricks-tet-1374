@@ -1,0 +1,12 @@
+# Declarative Automation Bundle — databricks-tet-1374 travel & bookings onboarding
+# Dev target: development mode (job names get a [dev <user>] prefix; safe to re-deploy).
+bundle:
+  name: databricks-tet-1374
+
+include:
+  - resources/*.yml
+
+targets:
+  dev:
+    default: true
+    mode: development

@@ -1,0 +1,1011 @@
+"""TravelCo Multi-Agent Assistant -- Task 9: Agentic AI and Multi-Agent Orchestration.
+
+One assistant for requests that need several capabilities: booking/payment lookups
+(Analytics Agent), policy explanations (Knowledge Agent - the RAG agent from Task 8)
+and external destination research (Research Agent - Wikipedia and web search).
+A Supervisor routes every request through a LangGraph StateGraph, and a synthesis
+step produces the final answer in labelled sections.
+
+Routing rules (implemented in code, not in an LLM):
+    intent            -> agent(s)              -> tools
+    ------------------------------------------------------------------
+    booking_lookup     -> Analytics             -> Unity Catalog functions
+                                                  dev.ops.get_booking_facts,
+                                                  dev.ops.get_payment_facts
+    aggregate         -> Analytics             -> gold_sql (read-only SELECT,
+                                                  restricted to dev.gold)
+    policy            -> Knowledge             -> retrieve_policy (Task 8 Vector
+                                                  Search index) + LLM
+    action (cancel/   -> Analytics + Knowledge -> impact + policy first, then
+    refund/change)                                  explicit confirmation, then
+                                                  execute_action -> SIMULATED
+                                                  request to dev.ops.agent_action_requests
+    research          -> Research              -> wikipedia_search / web_search + LLM
+
+Guardrails:
+  * Never invent booking facts or policy terms - every fact comes from a tool.
+  * Booking details are returned only when the supplied booking ID and customer
+    ID belong together (the Unity Catalog functions return NULL otherwise).
+  * No tool can change booking or payment data.  The ONLY write in the whole
+    workflow is a SIMULATED request row in dev.ops.agent_action_requests, and
+    the answer always says the action is simulated.
+  * Cancellation/refund/change requests always present the impact first and ask
+    for explicit confirmation.
+  * Personal data is masked (mask_pii) at every boundary before it is logged,
+    traced or stored.
+  * MLflow Tracing is enabled: every request, routing decision and tool call is
+    recorded as nested spans.
+"""
+from __future__ import annotations
+
+import html
+import json
+import operator
+import re
+from typing import Annotated, Optional, TypedDict
+
+import mlflow
+import requests
+from databricks.sdk import WorkspaceClient
+from langgraph.graph import END, START, StateGraph
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+CATALOG = "dev"
+OPS_SCHEMA = f"{CATALOG}.ops"
+GOLD_SCHEMA = f"{CATALOG}.gold"
+VS_INDEX_NAME = f"{CATALOG}.ai.policy_chunks_index"   # Task 8 Delta Sync index
+LLM_ENDPOINT = "databricks-gpt-oss-120b"                 # Databricks-hosted LLM (as in Task 8)
+EXPERIMENT_NAME = "tet1374_task9_multi_agent"
+TOP_K = 6                 # passages retrieved per knowledge question
+SQL_ROW_CAP = 100          # hard row cap for the read-only gold SQL tool
+
+_spark = None
+_workspace_client = None
+_graph = None
+_experiment_id = None
+
+
+def _workspace() -> WorkspaceClient:
+    global _workspace_client
+    if _workspace_client is None:
+        _workspace_client = WorkspaceClient()
+    return _workspace_client
+
+
+def init(spark_session, catalog=None, experiment=None):
+    """Initialise the agent (call once from the notebook); returns the compiled graph.
+
+    spark_session : the notebook's Spark session (used for the UC functions,
+                    the read-only SQL tool and the ai_query LLM calls)
+    catalog       : Unity Catalog name (default 'dev')
+    experiment    : MLflow experiment name; default '<user home>/tet1374_task9_multi_agent'
+    """
+    global CATALOG, OPS_SCHEMA, GOLD_SCHEMA, VS_INDEX_NAME
+    global _spark, _graph, _experiment_id, _gold_schema_cache
+    _gold_schema_cache = None
+    _spark = spark_session
+    if catalog:
+        CATALOG = catalog.lower()
+        OPS_SCHEMA = f"{CATALOG}.ops"
+        GOLD_SCHEMA = f"{CATALOG}.gold"
+        VS_INDEX_NAME = f"{CATALOG}.ai.policy_chunks_index"
+    if experiment is None:
+        user = _workspace().current_user.me().user_name or "unknown"
+        experiment = f"/Users/{user}/{EXPERIMENT_NAME}"
+    exp = mlflow.set_experiment(experiment)
+    _experiment_id = exp.experiment_id
+    _graph = build_graph()
+    return _graph
+
+
+# ---------------------------------------------------------------------------
+# PII masking - applied at every boundary before anything is logged/traced/stored
+# ---------------------------------------------------------------------------
+_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[A-Za-z]{2,}")
+_CARD_RE = re.compile(r"\b(?:\d[ -]?){13,16}\b")
+_PHONE_RE = re.compile(r"\+?\d[\d\s\-*]{7,}\d")
+
+
+def mask_pii(text, extra_terms=()):
+    """Mask personal data (emails, phones, card numbers, given names) in any text
+    that will be logged, traced or stored.  ISO dates are protected."""
+    if text is None:
+        return text
+    s = str(text)
+    stashed = []
+
+    def _stash(m):
+        stashed.append(m.group(1))
+        return f"@@D{len(stashed) - 1}@@"
+
+    s = _DATE_RE.sub(_stash, s)
+    s = _CARD_RE.sub("[CARD_NUMBER]", s)
+    s = _EMAIL_RE.sub("[EMAIL]", s)
+    s = _PHONE_RE.sub("[PHONE]", s)
+    for i, d in enumerate(stashed):
+        s = s.replace(f"@@D{i}@@", d)
+    for term in extra_terms:
+        if term and str(term).strip():
+            s = s.replace(str(term), "[NAME]")
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Graph state (defined in code, per the task)
+# ---------------------------------------------------------------------------
+def _merge_dict(existing, update):
+    out = dict(existing or {})
+    out.update(update or {})
+    return out
+
+
+class AgentState(TypedDict, total=False):
+    # conversation / request
+    messages: Annotated[list, operator.add]      # message log (always PII-masked)
+    request: str                                # the (masked) user request
+    scenario: str                                # label used in the Task 9 notebook
+    confirmed: bool                             # explicit user confirmation given
+    # detected intents and routing
+    customer_id: Optional[int]
+    booking_id: Optional[int]
+    intents: list                               # detected intents
+    plan: list                                   # ordered agent plan
+    next_agent: str                             # current routing decision
+    clarification_needed: bool
+    pending_action: Optional[str]                # CANCEL_BOOKING / REQUEST_REFUND / CHANGE_BOOKING
+    # agent execution
+    tool_calls: Annotated[list, operator.add]    # {agent, tool, args, ok}
+    results: Annotated[dict, _merge_dict]       # per-agent results
+    evidence: Annotated[list, operator.add]      # {tag, source, content}
+    errors: Annotated[list, operator.add]       # error strings
+    # output
+    confirmation_required: bool
+    final_answer: str
+    trace_id: str
+
+
+# ---------------------------------------------------------------------------
+# Intent detection and planning (routing rules in code)
+# ---------------------------------------------------------------------------
+def detect(request_text):
+    """Rule-based intent detection.  Returns
+    (customer_id, booking_id, intents, pending_action, clarification_needed, plan)."""
+    text = request_text
+    t = text.lower()
+
+    customer_id = None
+    booking_id = None
+    m = re.search(r"\bcustomer\s*(?:id|no|number)?\s*[:#]?\s*(\d+)", text, re.I)
+    if m:
+        customer_id = int(m.group(1))
+    m = re.search(r"\bbooking\s*(?:id|no|number)?\s*[:#]?\s*(\d+)", text, re.I)
+    if m:
+        booking_id = int(m.group(1))
+
+    intents = []
+    pending_action = None
+
+    # -- consequential action: an imperative cancel/refund/change clause that is
+    #    NOT phrased as a question ("cancel booking 398 now" vs "can I cancel ...?")
+    action_clause = False
+    for clause in re.split(r"[.!?;\n]+", t):
+        if re.search(r"\b(cancel|refund|reschedule|change)\b", clause) and not re.search(
+            r"\b(can|could|may|might|whether|possible|allowed|allow|does|do|is|are|what|how|tell|right)\b",
+            clause,
+        ):
+            action_clause = True
+    if action_clause:
+        intents.append("action")
+        if re.search(r"\bcancel", t):
+            pending_action = "CANCEL_BOOKING"
+        elif re.search(r"\brefund", t):
+            pending_action = "REQUEST_REFUND"
+        else:
+            pending_action = "CHANGE_BOOKING"
+
+    # -- booking / payment lookup
+    if booking_id is not None or re.search(r"\bmy booking\b|\bbooking details?\b|\bpayment\b|\bhow much\b|\bstatus\b", t):
+        intents.append("booking_lookup")
+
+    # -- policy / knowledge question
+    if re.search(
+        r"\b(policy|policies|cancel|cancell|refund|change|charge|fee|notice|check-?in|"
+        r"check-?out|free|deposit|faq|allow|allowed|pets?|visa|terms|dates?)\b",
+        t,
+    ):
+        intents.append("policy")
+
+    # -- current public information
+    if re.search(
+        r"\b(latest|current|recent|news|weather|events?|advisory|outbreak|"
+        r"public information|what'?s happening|right now)\b",
+        t,
+    ):
+        intents.append("research")
+
+    # -- aggregate business question / alternative destinations (not personal)
+    if (
+        re.search(
+            r"\b(alternative|other (destinations?|places?|options?)|compare|top \d|top-|best|"
+            r"cheapest|most popular|average|revenue|trend|how many|by (destination|hotel|"
+            r"supplier|month|quarter|channel|city))\b",
+            t,
+        )
+        and booking_id is None
+        and "my booking" not in t
+    ):
+        intents.append("aggregate")
+
+    # -- a personal booking/action request without BOTH ids cannot be served
+    clarification_needed = (
+        "booking_lookup" in intents or "action" in intents
+    ) and (booking_id is None or customer_id is None)
+
+    # -- plan: analytics first (facts), then knowledge (policy), then research
+    plan = []
+    if "booking_lookup" in intents or "aggregate" in intents:
+        plan.append("analytics")
+    if "policy" in intents or "action" in intents:
+        plan.append("knowledge")
+    if "research" in intents:
+        plan.append("research")
+    plan = list(dict.fromkeys(plan))
+
+    return customer_id, booking_id, intents, pending_action, clarification_needed, plan
+
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+def _llm_raw(prompt):
+    """Call the Databricks-hosted LLM through the ai_query SQL function (as in Task 8)."""
+    if _spark is None:
+        raise RuntimeError("agent not initialised - call agent.init(spark) first")
+    esc = str(prompt).replace("'", "''")
+    return _spark.sql(f"SELECT ai_query('{LLM_ENDPOINT}', '{esc}') AS a").collect()[0]["a"]
+
+
+@mlflow.trace(name="tool:llm", span_type="TOOL")
+def llm(prompt):
+    """LLM call (Databricks-hosted model via ai_query). Input is masked first."""
+    return _llm_raw(mask_pii(prompt))
+
+
+@mlflow.trace(name="tool:uc_booking_facts", span_type="TOOL")
+def uc_booking_facts(customer_id, booking_id):
+    """Booking lookup - ONLY through the Unity Catalog function from Task 10.
+
+    dev.ops.get_booking_facts returns data only when the booking belongs to the
+    given customer (ownership guardrail); otherwise it returns NULL and the
+    assistant must refuse.  The customer name is masked before the result
+    enters any trace or log."""
+    if _spark is None:
+        raise RuntimeError("agent not initialised - call agent.init(spark) first")
+    row = _spark.sql(
+        f"SELECT {OPS_SCHEMA}.get_booking_facts({int(booking_id)}, {int(customer_id)}) AS v"
+    ).collect()[0]["v"]
+    if row is None:
+        return None
+    d = json.loads(json.dumps(row.asDict(recursive=True), default=str))
+    name = d.get("customer_name")
+    d["customer_name"] = "[NAME]"
+    return json.loads(mask_pii(json.dumps(d, default=str), extra_terms=[name]))
+
+
+@mlflow.trace(name="tool:uc_payment_facts", span_type="TOOL")
+def uc_payment_facts(customer_id, booking_id):
+    """Payment lookup - ONLY through the Unity Catalog function from Task 10,
+    with the same ownership guardrail.  Read-only."""
+    if _spark is None:
+        raise RuntimeError("agent not initialised - call agent.init(spark) first")
+    row = _spark.sql(
+        f"SELECT {OPS_SCHEMA}.get_payment_facts({int(booking_id)}, {int(customer_id)}) AS v"
+    ).collect()[0]["v"]
+    if row is None:
+        return None
+    return json.loads(mask_pii(json.dumps(row.asDict(recursive=True), default=str)))
+
+
+_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(insert|update|delete|merge|drop|alter|create|truncate|grant|revoke|set|"
+    r"reset|refresh|optimize|vacuum|call|copy|restore|clone|write)\b",
+    re.I,
+)
+
+
+@mlflow.trace(name="tool:gold_sql", span_type="TOOL")
+def gold_sql(query):
+    """Read-only SQL tool restricted to the gold schema.
+
+    Accepts exactly one SELECT/WITH statement; every FROM/JOIN reference must be
+    a fully-qualified dev.gold.* object; any data-change keyword is rejected.
+    A hard row cap is applied.  Nothing can change booking or payment data here."""
+    if _spark is None:
+        raise RuntimeError("agent not initialised - call agent.init(spark) first")
+    q = re.sub(r"--[^\n]*", "", str(query or "")).strip().rstrip(";").strip()
+    if not q or ";" in q:
+        raise ValueError("read-only SQL tool: exactly one statement, no semicolons")
+    if not re.match(r"(?is)^(select|with)\b", q):
+        raise ValueError("read-only SQL tool: only a single SELECT/WITH statement is allowed")
+    if _SQL_FORBIDDEN_RE.search(q):
+        raise ValueError("read-only SQL tool: data-change statements are not allowed")
+    refs = [m.group(2).strip('`"') for m in re.finditer(r"(?i)\b(from|join)\s+`?([\w.]+)`?", q)]
+    # CTE names defined in the statement itself are allowed references
+    cte_names = {m.group(1).lower() for m in re.finditer(r"(?is)(?:\bwith\b|,)\s*(\w+)\s+as\s*\(", q)}
+    if not refs:
+        raise ValueError("read-only SQL tool: no table reference found")
+    gold_refs = [r for r in refs if r.lower().startswith(GOLD_SCHEMA.lower() + ".")]
+    bad = [r for r in refs if not (r.lower().startswith(GOLD_SCHEMA.lower() + ".") or r.lower() in cte_names)]
+    if not gold_refs:
+        raise ValueError(f"read-only SQL tool: only {GOLD_SCHEMA}.* objects are allowed, found {refs}")
+    if bad:
+        raise ValueError(f"read-only SQL tool: only {GOLD_SCHEMA}.* objects (or CTEs defined in the statement) are allowed, found {bad}")
+    if not re.search(r"(?i)\blimit\b", q):
+        q = q + f"\nLIMIT {SQL_ROW_CAP}"
+    pdf = _spark.sql(q).toPandas()
+    rows = json.loads(mask_pii(pdf.to_json(orient="records")))
+    return {"sql": query, "validated_sql": q, "rows": rows, "n_rows": len(rows)}
+
+
+@mlflow.trace(name="tool:retrieve_policy", span_type="RETRIEVER")
+def retrieve_policy(question, k=TOP_K):
+    """RAG retrieval on the Task 8 Vector Search index over TravelCo's internal
+    documents (ai.policy_chunks).  Returns top-k passages with doc id, section
+    and similarity score.
+
+    The span is typed RETRIEVER and each passage additionally carries a
+    'page_content' key and a doc_uri in 'metadata', so MLflow GenAI evaluation
+    (e.g. the retrieval-groundedness judge) can read the retrieved context
+    straight from the trace.  Every other consumer (knowledge agent,
+    synthesizer) keeps using the original keys."""
+    resp = _workspace().vector_search_indexes.query_index(
+        index_name=VS_INDEX_NAME,
+        columns=["chunk_id", "doc_id", "title", "section", "page_no", "doc_type", "text"],
+        query_text=question,
+        num_results=k,
+    )
+    cols = ["chunk_id", "doc_id", "title", "section", "page_no", "doc_type", "text", "score"]
+    passages = [{c: v for c, v in zip(cols, row)} for row in resp.result.data_array]
+    for p in passages:
+        p["page_content"] = p["text"]
+        p["metadata"] = {"doc_uri": f"doc:{p['doc_id']}", "section": p["section"]}
+    return passages
+
+
+@mlflow.trace(name="tool:wikipedia_search", span_type="TOOL")
+def wikipedia_search(query, limit=3):
+    """Wikipedia search (public information) - used only when current public
+    information is needed."""
+    r = requests.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={"action": "query", "list": "search", "srsearch": query,
+                "format": "json", "srlimit": limit},
+        headers={"User-Agent": "TravelCoAgent/1.0"},
+        timeout=15,
+    )
+    r.raise_for_status()
+    out = []
+    for it in r.json().get("query", {}).get("search", []):
+        snippet = html.unescape(re.sub(r"<[^>]+>", "", it.get("snippet", "")))
+        out.append({
+            "source": "https://en.wikipedia.org/wiki/" + it["title"].replace(" ", "_"),
+            "title": it["title"],
+            "snippet": snippet,
+        })
+    return out
+
+
+@mlflow.trace(name="tool:web_search", span_type="TOOL")
+def web_search(query, limit=5):
+    """Web search (DuckDuckGo HTML endpoint) - used only when current public
+    information is needed."""
+    r = requests.post(
+        "https://html.duckduckgo.com/html/",
+        data={"q": query},
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        timeout=15,
+    )
+    out = []
+    if r.status_code == 200:
+        links = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S)
+        snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.S)
+
+        def clean(x):
+            return html.unescape(re.sub(r"<[^>]+>", "", x)).strip()
+
+        for (u, t), s in list(zip(links, snips))[:limit]:
+            out.append({"source": u, "title": clean(t), "snippet": clean(s)})
+    if not out:
+        out.append({"source": "(web search)", "title": "No results returned",
+                    "snippet": "The web search returned no usable results."})
+    return out
+
+
+@mlflow.trace(name="tool:request_simulated_action", span_type="TOOL")
+def request_simulated_action(customer_id, booking_id, action_type, impact_summary, details):
+    """The ONLY write in the whole workflow: a SIMULATED request row in
+    dev.ops.agent_action_requests.  No booking or payment data is ever changed -
+    a human operations agent executes the real change through the internal
+    system.  Everything written here is PII-masked."""
+    if _spark is None:
+        raise RuntimeError("agent not initialised - call agent.init(spark) first")
+
+    def esc(s):
+        return str(s).replace("'", "''")
+
+    _spark.sql(
+        f"""INSERT INTO {OPS_SCHEMA}.agent_action_requests
+            (created_ts, customer_id, booking_id, action_type, status, impact_summary, details)
+            VALUES (current_timestamp(), {int(customer_id)}, {int(booking_id)},
+                    '{esc(action_type)}', 'SIMULATED',
+                    '{esc(mask_pii(impact_summary))}', '{esc(mask_pii(details))}')"""
+    )
+    rid = _spark.sql(
+        f"""SELECT max(request_id) AS rid FROM {OPS_SCHEMA}.agent_action_requests
+            WHERE booking_id={int(booking_id)} AND customer_id={int(customer_id)}
+              AND status='SIMULATED'"""
+    ).collect()[0]["rid"]
+    return {"request_id": rid, "status": "SIMULATED",
+            "note": "simulated only - no booking or payment data was changed"}
+
+
+# ---------------------------------------------------------------------------
+# Supervisor node: intent detection, planning and routing
+# ---------------------------------------------------------------------------
+@mlflow.trace(name="supervisor_routing", span_type="CHAIN")
+def supervisor_node(state: AgentState):
+    updates = {}
+    msgs = []
+    if not state.get("intents"):
+        customer_id, booking_id, intents, pending_action, needs_clarification, plan = detect(
+            state["request"]
+        )
+        updates.update({
+            "customer_id": customer_id,
+            "booking_id": booking_id,
+            "intents": intents,
+            "plan": plan,
+            "pending_action": pending_action,
+            "clarification_needed": needs_clarification,
+        })
+        msgs.append({
+            "role": "supervisor",
+            "content": mask_pii(
+                f"Detected intents: {intents}; plan: {plan}"
+                + (f"; action {pending_action} requires explicit confirmation" if pending_action else "")
+                + ("; booking ID + customer ID required for booking data" if needs_clarification else "")
+            ),
+        })
+
+    results = state.get("results") or {}
+    # plan: prefer the plan computed in THIS update (state is the pre-update snapshot)
+    plan = updates.get("plan", state.get("plan") or [])
+    if state.get("confirmed") and state.get("pending_action") and "action" not in results:
+        nxt = "execute_action"          # explicit confirmation received -> simulated write
+    else:
+        remaining = [a for a in plan if a not in results]
+        nxt = remaining[0] if remaining else "synthesize"
+    updates["next_agent"] = nxt
+    msgs.append({"role": "supervisor", "content": f"routing -> {nxt}"})
+    updates["messages"] = msgs
+    return updates
+
+
+def _route(state: AgentState):
+    return state.get("next_agent") or "synthesize"
+
+
+# ---------------------------------------------------------------------------
+# Analytics Agent
+# ---------------------------------------------------------------------------
+_SQL_GEN_PROMPT = """You write Databricks SQL. Write ONE single read-only SELECT statement that answers the question.
+Rules: use ONLY the tables and views listed in the SCHEMA below, fully qualified as {gold}.<name>; no other schema, table or function may be referenced; no semicolons; no comments.
+For time-based reporting use the single as-of date row in {gold}.kpi_as_of_date - never use current_date().
+Return ONLY the SQL text.
+SCHEMA:
+{schema}
+QUESTION: {q}"""
+
+_gold_schema_cache = None
+
+
+def gold_schema_description():
+    """One-line-per-table description of the gold schema, cached, for the SQL-writing LLM."""
+    global _gold_schema_cache
+    if _gold_schema_cache is None:
+        rows = _spark.sql(
+            f"""SELECT table_name,
+                      concat_ws(', ', collect_list(concat(column_name, ' ', data_type))) AS cols
+               FROM {CATALOG}.information_schema.columns
+               WHERE table_schema = 'gold'
+               GROUP BY table_name ORDER BY table_name"""
+        ).collect()
+        _gold_schema_cache = "\n".join(
+            f"{GOLD_SCHEMA}.{r['table_name']} ({r['cols']})" for r in rows
+        )
+    return _gold_schema_cache
+
+
+def _fmt_booking(b, p):
+    def money(v):
+        try:
+            return f"INR {float(v):,.2f}"
+        except Exception:
+            return f"{v}"
+
+    return "\n".join([
+        f"Booking {b['booking_id']} (customer {b['customer_id']}, personal details masked)",
+        f"Destination: {b['destination']}; booking type {b['booking_type']} (via {b['booking_channel']}); "
+        f"status {b['booking_status']}.",
+        f"Booked on {b['booking_date']}; travel date {b['travel_date']}.",
+        f"{b['line_count']} booking line(s); total value {money(b['total_amount'])}; "
+        f"rate type(s): {b['rate_types']}.",
+        f"Payments: {p['payment_count']} payment(s) via {p['payment_methods']} - paid {money(p['total_paid'])}, "
+        f"refunded {money(p['total_refunded'])}, first payment {p['first_payment_date']}; "
+        f"payment status {p['payment_statuses']}.",
+    ])
+
+
+@mlflow.trace(name="analytics_agent", span_type="AGENT")
+def analytics_node(state: AgentState):
+    msgs, evidence, tool_calls, errors = [], [], [], []
+    res = {}
+    cid, bid = state.get("customer_id"), state.get("booking_id")
+    intents = state.get("intents") or []
+
+    if "aggregate" in intents and bid is None and cid is None:
+        # aggregate business question / alternative destinations -> read-only SQL tool
+        failures = []
+        out = None
+        for _attempt in range(2):          # one retry with the error fed back to the LLM
+            try:
+                prompt = _SQL_GEN_PROMPT.format(
+                    gold=GOLD_SCHEMA, schema=gold_schema_description(), q=state["request"]
+                )
+                if failures:
+                    prompt += "\nA previous attempt failed with: " + failures[-1] + "\nFix the query."
+                sql = llm(prompt)
+                out = gold_sql(sql)
+                break
+            except Exception as e:
+                failures.append(str(e)[:300])
+        if out is not None:
+            tool_calls.append({"agent": "analytics", "tool": "gold_sql",
+                               "args": {"sql": out["validated_sql"]}, "ok": True})
+            res = {"aggregate": out}
+            evidence.append({
+                "tag": "internal_data",
+                "source": f"read-only SQL tool restricted to {GOLD_SCHEMA}: {out['validated_sql'][:200]}",
+                "content": mask_pii(json.dumps(out["rows"], default=str))[:800],
+            })
+            msgs.append({"role": "analytics",
+                         "content": mask_pii(f"aggregate query returned {out['n_rows']} row(s) from {GOLD_SCHEMA}")})
+        else:
+            errors.append(f"read-only SQL tool rejected/failed: {failures[-1] if failures else 'unknown'}")
+            res = {"aggregate_error": failures[-1] if failures else "unknown"}
+    elif bid is not None and cid is not None:
+        # personal booking / payment lookup -> ONLY the Unity Catalog functions
+        try:
+            b = uc_booking_facts(cid, bid)
+            tool_calls.append({"agent": "analytics", "tool": f"{OPS_SCHEMA}.get_booking_facts",
+                               "args": {"booking_id": bid, "customer_id": cid}, "ok": b is not None})
+            p = uc_payment_facts(cid, bid)
+            tool_calls.append({"agent": "analytics", "tool": f"{OPS_SCHEMA}.get_payment_facts",
+                               "args": {"booking_id": bid, "customer_id": cid}, "ok": p is not None})
+            if b is None:
+                refusal = (
+                    f"Booking {bid} does not exist or does not belong to customer {cid}. "
+                    "TravelCo returns booking details only when the booking ID and the "
+                    "customer ID belong together, so no details can be shared."
+                )
+                errors.append(refusal)
+                res = {"refused": True, "text": refusal}
+                msgs.append({"role": "analytics", "content": mask_pii(refusal)})
+            else:
+                text = _fmt_booking(b, p)
+                res = {"refused": False, "text": text, "booking": b, "payment": p}
+                evidence.append({
+                    "tag": "internal_data",
+                    "source": (f"Unity Catalog functions {OPS_SCHEMA}.get_booking_facts and "
+                               f"{OPS_SCHEMA}.get_payment_facts over {GOLD_SCHEMA} "
+                               f"(booking {bid}, customer {cid}; ownership verified)"),
+                    "content": text,
+                })
+                msgs.append({"role": "analytics", "content": mask_pii(text)})
+        except Exception as e:
+            errors.append(f"analytics agent failed: {e}")
+            res = {"error": str(e)}
+    else:
+        res = {"skipped": "booking ID and customer ID are required before any TravelCo booking data can be shown"}
+        msgs.append({"role": "analytics", "content": res["skipped"]})
+
+    return {"results": {"analytics": res}, "evidence": evidence,
+            "messages": msgs, "tool_calls": tool_calls, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Agent (the RAG agent from Task 8)
+# ---------------------------------------------------------------------------
+KNOWLEDGE_RULES = """You are TravelCo's internal Knowledge Agent answering customer-service employee questions.
+Rules:
+1. Answer ONLY from the CONTEXT PASSAGES below. Never use outside knowledge.
+2. Support every factual statement with a citation in the form [doc_id, section], e.g. [POL-CXL-004, section 3].
+3. If the passages do not contain the answer, reply exactly: "The documents do not contain an answer to this question." and briefly say what is missing.
+4. Conflict handling. ALWAYS compare every Customer FAQ (FAQ-001) passage in the context with the formal policies: if they state different values or timeframes for the same question, that IS a conflict and you MUST disclose it. For every conflict: (a) quote both conflicting values with their citations, (b) state that the document precedence rule - itself stated in the policies ([POL-CXL-004, section 1] and [POL-RFD-002, section 1]) - makes the formal policy prevail over the Customer FAQ, marketing material and verbal statements, and (c) give the policy value as the valid answer. Even when the wordings differ (for example one passage says refunds are 'initiated within X business days' and another says refunds are 'processed within Y business days'), if X and Y are different durations for the same process, that IS still a conflict: quote both, disclose, and apply the precedence rule. Never silently ignore a differing FAQ value.
+5. Do not invent rules, numbers, fees or exceptions."""
+
+
+def _policy_question(state):
+    """Canonical retrieval question for action intents and date-change questions
+    (better retrieval than the raw request); otherwise the raw request is used."""
+    pa = state.get("pending_action")
+    req = state["request"] or ""
+    if pa == "CANCEL_BOOKING" or (pa is None and re.search(r"cancel|cancell", req, re.I) and not re.search(r"right|faq says", req, re.I)):
+        return ("What are the cancellation rules and charges for hotel rooms - when is a "
+                "cancellation free of charge, and what is charged for Refundable and "
+                "Non-refundable rates? How is the refund calculated?")
+    if pa == "CHANGE_BOOKING" or (pa is None and re.search(r"change\s+(the\s+)?(travel\s+)?dates?|change my dates", req, re.I)):
+        return "Can a customer change the travel dates of a confirmed booking, and under what conditions and charges?"
+    if pa == "REQUEST_REFUND":
+        return "What are TravelCo's refund rules, timelines and amounts for cancelled bookings?"
+    return req
+
+
+@mlflow.trace(name="tool:knowledge_llm", span_type="TOOL")
+def knowledge_llm(question, passages):
+    ctx = "\n\n".join(
+        f"[{p['doc_id']} | {p['title']} | section: {p['section']}]\n{p['text']}"
+        for p in passages
+    )
+    prompt = (
+        f"{KNOWLEDGE_RULES}\n\nCONTEXT PASSAGES:\n{ctx}\n\nQUESTION: {question}\n\n"
+        "First write 'COMPARISON:' - list every retrieved passage relevant to the question (doc_id, section, what it states) "
+        "and explicitly note any differing values between FAQ-001 and the formal policies. "
+        "Then write 'FINAL ANSWER:' - apply rules 1-5 and cite [doc_id, section] for each statement."
+    )
+    return llm(prompt)
+
+
+@mlflow.trace(name="knowledge_agent", span_type="AGENT")
+def knowledge_node(state: AgentState):
+    msgs, evidence, tool_calls, errors = [], [], [], []
+    question = _policy_question(state)
+    res = {}
+    try:
+        passages = retrieve_policy(question)
+        tool_calls.append({"agent": "knowledge",
+                           "tool": f"retrieve_policy (Vector Search on {VS_INDEX_NAME})",
+                           "args": {"question": mask_pii(question), "k": TOP_K},
+                           "ok": bool(passages)})
+        answer = knowledge_llm(question, passages)
+        for p in passages:
+            evidence.append({
+                "tag": "internal_policy",
+                "source": f"[{p['doc_id']}, section {p['section']}] (similarity {float(p['score']):.2f})",
+                "content": mask_pii(p["text"])[:500],
+            })
+        res = {"question": question, "answer": answer,
+               "passages": [{"doc_id": p["doc_id"], "section": p["section"],
+                             "score": float(p["score"])} for p in passages]}
+        msgs.append({"role": "knowledge", "content": mask_pii(answer)[:1500]})
+    except Exception as e:
+        errors.append(f"knowledge agent failed: {e}")
+        res = {"error": str(e)}
+    return {"results": {"knowledge": res}, "evidence": evidence,
+            "messages": msgs, "tool_calls": tool_calls, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Research Agent (Wikipedia + web search, only for current public information)
+# ---------------------------------------------------------------------------
+@mlflow.trace(name="tool:research_llm", span_type="TOOL")
+def research_llm(query, wiki, web):
+    results = json.dumps([{"source": r["source"], "title": r["title"], "snippet": r["snippet"]}
+                         for r in (wiki + web)], default=str)
+    prompt = (
+        f"You are TravelCo's Research Agent. Below are search results retrieved for a question.\n\n"
+        "RULES:\n"
+        "1. Answer ONLY from the SEARCH RESULTS below.\n"
+        "2. Support each statement with a citation of the form [source: <url or title>].\n"
+        "3. If the results partially answer the question, give the partial answer with citations "
+        "and state exactly what is missing.\n"
+        "4. If nothing in the results is relevant, reply exactly: \"The search results do not "
+        "contain an answer to this question.\" and briefly say what is missing.\n"
+        "5. End with one line noting that public web information may be unofficial or out of "
+        "date, and to verify with official sources.\n\n"
+        f"QUESTION: {query}\n\nSEARCH RESULTS:\n{results}"
+    )
+    return llm(prompt)
+
+
+def _research_query(state):
+    """Extract the current-public-information sub-question from the request
+    (drop the personal booking/policy clauses) so the search tools get a clean query."""
+    req = state["request"] or ""
+    clauses = re.split(r"[,;.?\n]+", req)
+    keep = [c for c in clauses if re.search(
+        r"\b(latest|current|recent|news|weather|events?|advisory|outbreak|public|"
+        r"happening|visa)\b", c, re.I)]
+    q = " ".join(keep) if keep else req
+    q = re.sub(r"(?i)^\s*(and\s+)?(what\s+is|what's|tell\s+me\s+about|show\s+me)\s+", "", q.strip())
+    return q.strip() or req
+
+
+@mlflow.trace(name="research_agent", span_type="AGENT")
+def research_node(state: AgentState):
+    msgs, evidence, tool_calls, errors = [], [], [], []
+    query = _research_query(state)
+    res = {}
+    try:
+        wiki = wikipedia_search(query)
+        tool_calls.append({"agent": "research", "tool": "wikipedia_search",
+                           "args": {"query": mask_pii(query)}, "ok": bool(wiki)})
+        web = web_search(query)
+        tool_calls.append({"agent": "research", "tool": "web_search",
+                           "args": {"query": mask_pii(query)}, "ok": bool(web)})
+        answer = research_llm(query, wiki, web)
+        for r in (wiki + web)[:6]:
+            evidence.append({
+                "tag": "external_research",
+                "source": r["source"],
+                "content": mask_pii(f"{r['title']} - {r['snippet']}")[:500],
+            })
+        res = {"query": query, "wiki": wiki, "web": web, "answer": answer}
+        msgs.append({"role": "research", "content": mask_pii(answer)[:1500]})
+    except Exception as e:
+        errors.append(f"research agent failed: {e}")
+        res = {"error": str(e)}
+    return {"results": {"research": res}, "evidence": evidence,
+            "messages": msgs, "tool_calls": tool_calls, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Execute-action node (runs only after explicit confirmation)
+# ---------------------------------------------------------------------------
+@mlflow.trace(name="execute_action", span_type="AGENT")
+def execute_action_node(state: AgentState):
+    msgs, evidence, tool_calls, errors = [], [], [], []
+    cid, bid = state.get("customer_id"), state.get("booking_id")
+    action = state.get("pending_action") or "ACTION"
+    res = {}
+    # re-verify ownership with the Unity Catalog function before anything is written
+    b = uc_booking_facts(cid, bid) if (cid is not None and bid is not None) else None
+    tool_calls.append({"agent": "execute_action", "tool": f"{OPS_SCHEMA}.get_booking_facts",
+                       "args": {"booking_id": bid, "customer_id": cid}, "ok": b is not None})
+    if b is None:
+        msg = (f"Action NOT executed: booking {bid} does not exist or does not belong to "
+               f"customer {cid} (ownership re-check failed).")
+        errors.append(msg)
+        res = {"status": "refused", "text": msg}
+        msgs.append({"role": "execute_action", "content": msg})
+    else:
+        p = uc_payment_facts(cid, bid)
+        impact = (state.get("results") or {}).get("analytics", {}).get("text") or _fmt_booking(b, p)
+        knowledge_answer = (state.get("results") or {}).get("knowledge", {}).get("answer", "")
+        details = json.dumps({"scenario": state.get("scenario", ""),
+                              "confirmed": True,
+                              "policy_summary": knowledge_answer[:600]}, default=str)
+        rr = request_simulated_action(cid, bid, action, impact, details)
+        tool_calls.append({"agent": "execute_action", "tool": "request_simulated_action",
+                           "args": {"booking_id": bid, "customer_id": cid, "action_type": action},
+                           "ok": True})
+        msg = (f"Simulated {action} request recorded in {OPS_SCHEMA}.agent_action_requests "
+               f"(request_id {rr['request_id']}). No booking or payment data was changed - "
+               "the action is SIMULATED.")
+        res = {"status": "SIMULATED", "text": msg, "request": rr}
+        evidence.append({"tag": "internal_data",
+                         "source": f"{OPS_SCHEMA}.agent_action_requests (simulated action log, request_id {rr['request_id']})",
+                         "content": mask_pii(impact)[:600]})
+        msgs.append({"role": "execute_action", "content": mask_pii(msg)})
+    return {"results": {"action": res}, "evidence": evidence,
+            "messages": msgs, "tool_calls": tool_calls, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Response synthesis (labelled sections, references, explicit uncertainty)
+# ---------------------------------------------------------------------------
+@mlflow.trace(name="synthesize_response", span_type="CHAIN")
+def synthesize_node(state: AgentState):
+    results = state.get("results") or {}
+    an = results.get("analytics") or {}
+    kn = results.get("knowledge") or {}
+    rs = results.get("research") or {}
+    parts = []
+
+    # ---- Booking facts (TravelCo data)
+    lines = ["## Booking facts (TravelCo data)"]
+    if an.get("refused"):
+        lines += [
+            an["text"],
+            "References: dev.ops.get_booking_facts(booking, customer) returned NULL - the "
+            "Unity Catalog function itself enforces that the booking ID and the customer ID "
+            "belong together.",
+            "Uncertainty: none about the refusal - the lookup is deterministic; no booking "
+            "details are shown.",
+        ]
+    elif an.get("text"):
+        lines += [
+            an["text"],
+            "References: Unity Catalog functions dev.ops.get_booking_facts and "
+            "dev.ops.get_payment_facts over the gold warehouse (fact_booking, "
+            "fact_booking_item, fact_payment, dim_customer, dim_destination).",
+            "Uncertainty: figures are warehouse values from the current gold build; no numbers "
+            "outside these function results are included.",
+        ]
+    elif an.get("aggregate"):
+        lines += [
+            "Answered with the read-only SQL tool restricted to " + GOLD_SCHEMA + ":",
+            an["aggregate"]["validated_sql"],
+            "Rows:", json.dumps(an["aggregate"]["rows"], default=str)[:1500],
+            "References: dev.gold objects only (validated by the gold_sql tool).",
+            "Uncertainty: aggregate figures depend on the gold build as of the KPI as-of date.",
+        ]
+    elif an.get("aggregate_error"):
+        lines += ["The read-only SQL tool did not answer: " + str(an["aggregate_error"]),
+                  "Uncertainty: no gold data is shown because the query could not be validated."]
+    else:
+        lines += [
+            ("No TravelCo booking data was retrieved: please provide BOTH your customer ID "
+             "and the booking ID so TravelCo can verify the booking belongs to you.")
+            if state.get("clarification_needed")
+            else "No TravelCo booking data was required for this request."
+        ]
+    parts.append("\n".join(lines))
+
+    # ---- Policy (internal documents)
+    lines = ["## Policy (internal documents)"]
+    if kn.get("answer"):
+        lines += [
+            kn["answer"],
+            "References: retrieved passages from TravelCo's internal document store "
+            "(cited inline as [doc_id, section]; see the Evidence list of this run).",
+            "Uncertainty: the answer comes only from the retrieved internal passages; where "
+            "passages conflict, the document precedence rule (POL-CXL-004 s.1 / POL-RFD-002 "
+            "s.1) applies and the conflict is disclosed; if the documents do not contain the "
+            "answer, that is stated explicitly.",
+        ]
+    else:
+        lines.append("No internal-document question was detected for this request.")
+    parts.append("\n".join(lines))
+
+    # ---- External research
+    lines = ["## External research"]
+    if rs.get("answer"):
+        lines += [
+            rs["answer"],
+            "References: public web sources cited inline (Wikipedia / web search); see the "
+            "Evidence list of this run.",
+            "Uncertainty: public information can be unofficial or out of date; verify with "
+            "official sources before relying on it.",
+        ]
+    else:
+        lines.append("Not needed for this request - no external research tools were called.")
+    parts.append("\n".join(lines))
+
+    # ---- Requested action: impact + explicit confirmation (never auto-execute)
+    confirmation_required = False
+    if state.get("pending_action") and not state.get("confirmed"):
+        confirmation_required = True
+        impact_text = an.get("text") or ""
+        policy_text = kn.get("answer") or ""
+        parts.append("\n".join([
+            "## Requested action - impact and confirmation",
+            "TravelCo never executes cancellations, refunds or changes automatically.",
+            "Impact of the requested " + str(state.get("pending_action")) + ":",
+            impact_text or ("The booking details could not be verified - please provide the "
+                            "booking ID and the customer ID."),
+            "Policy terms that apply (from the Policy section above):",
+            (policy_text[:1500] if policy_text else "n/a"),
+            "Please reply with an explicit confirmation (for example: 'I confirm the "
+            "cancellation of booking 398') if you want to proceed. Nothing has been changed yet.",
+        ]))
+
+    act = results.get("action") or {}
+    if act.get("status") == "SIMULATED":
+        parts.append("\n".join([
+            "## Action taken (SIMULATED)",
+            act["text"],
+            "Even after your confirmation, TravelCo's assistant writes only a SIMULATED "
+            "request to " + OPS_SCHEMA + ".agent_action_requests. A human operations agent "
+            "executes the real change through the internal system. No booking or payment "
+            "data was changed.",
+        ]))
+
+    final_answer = "\n\n".join(parts)
+    return {
+        "final_answer": final_answer,
+        "confirmation_required": confirmation_required,
+        "messages": [{"role": "assistant", "content": mask_pii(final_answer)}],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Graph construction and entry point
+# ---------------------------------------------------------------------------
+def build_graph():
+    """Supervisor -> (Analytics | Knowledge | Research | execute_action) -> synthesize."""
+    g = StateGraph(AgentState)
+    g.add_node("supervisor", supervisor_node)
+    g.add_node("analytics", analytics_node)
+    g.add_node("knowledge", knowledge_node)
+    g.add_node("research", research_node)
+    g.add_node("execute_action", execute_action_node)
+    g.add_node("synthesize", synthesize_node)
+    g.add_edge(START, "supervisor")
+    g.add_conditional_edges(
+        "supervisor",
+        _route,
+        {"analytics": "analytics", "knowledge": "knowledge", "research": "research",
+         "execute_action": "execute_action", "synthesize": "synthesize", END: END},
+    )
+    for n in ("analytics", "knowledge", "research", "execute_action"):
+        g.add_edge(n, "supervisor")
+    g.add_edge("synthesize", END)
+    return g.compile()
+
+
+@mlflow.trace(name="multi_agent_request", span_type="CHAIN")
+def run_request(user_text, confirmed=False, prior_state=None, scenario=""):
+    """Run one request through the multi-agent graph.
+
+    Returns the final state, including: messages, request, intents, plan,
+    tool_calls, evidence (tagged internal_data / internal_policy /
+    external_research with source references), errors, confirmation_required,
+    final_answer and the MLflow trace_id.
+    """
+    if _graph is None:
+        raise RuntimeError("agent not initialised - call agent.init(spark) first")
+    prior = prior_state or {}
+    init_state = {
+        "messages": [{"role": "user", "content": mask_pii(user_text)}],
+        "request": mask_pii(user_text),
+        "scenario": scenario,
+        "confirmed": confirmed,
+        "intents": list(prior.get("intents") or []),
+        "plan": list(prior.get("plan") or []),
+        "customer_id": prior.get("customer_id"),
+        "booking_id": prior.get("booking_id"),
+        "pending_action": prior.get("pending_action"),
+        "clarification_needed": prior.get("clarification_needed", False),
+        "results": dict(prior.get("results") or {}),
+    }
+    final = _graph.invoke(init_state, config={"recursion_limit": 30})
+    try:
+        mlflow.flush_trace_async_logging()
+    except Exception:
+        pass
+    try:
+        final["trace_id"] = mlflow.get_active_trace_id() or mlflow.get_last_active_trace_id()
+    except Exception:
+        final["trace_id"] = None
+    return final
+
+
+def get_trace_link(trace_id=None):
+    """Deep link to the MLflow trace of a request (routing + tool spans)."""
+    if trace_id is None:
+        try:
+            trace_id = mlflow.get_last_active_trace_id()
+        except Exception:
+            trace_id = None
+    if not trace_id or not _experiment_id:
+        return "(trace link not available)"
+    host = _workspace().config.host.rstrip("/")
+    return f"{host}#mlflow/experiments/{_experiment_id}/traces/{trace_id}"
+
+
+def list_traces(limit=20):
+    """Most recent MLflow traces of the agent experiment (for verification)."""
+    from mlflow import MlflowClient
+
+    client = MlflowClient()
+    traces = client.search_traces(
+        locations=[_experiment_id], max_results=limit,
+        order_by=["attributes.timestamp DESC"],
+    )
+    return [{"trace_id": t.info.trace_id,
+             "name": getattr(t.info, "request_id", None) or "multi_agent_request",
+             "spans": len(t.data.spans or [])} for t in traces]

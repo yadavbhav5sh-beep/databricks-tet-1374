@@ -1,0 +1,83 @@
+# Task 6 — parameterized travel & bookings pipeline job (dev target)
+# ingest_bronze -> silver_transform -> dq_gate -> scd1_customer -> gold_build
+# Every task depends on the previous one, so a failure stops the chain and downstream
+# tasks never run. dq_gate fails the job when any table's reject rate exceeds the
+# dq_reject_threshold_pct parameter. The platform refreshes daily at 02:30 IST.
+resources:
+  jobs:
+    travel_bookings_pipeline:
+      name: travel_bookings_pipeline
+      description: >-
+        Travel & bookings refresh: Bronze ingestion, Silver transform with a data-quality
+        gate, SCD1 customer dimension, and the Gold star schema build with reconciliation.
+      tags:
+        project: databricks-tet-1374
+      schedule:
+        quartz_cron_expression: "0 30 2 * * ?"
+        timezone_id: Asia/Kolkata
+      parameters:
+        - name: catalog
+          default: DEV
+        - name: env
+          default: dev
+        - name: batch_id
+          default: batch_20261221
+        - name: as_of_date
+          default: "2026-12-21"
+        - name: dq_reject_threshold_pct
+          default: "10"
+        - name: simulate_failure
+          default: "false"
+      tasks:
+        - task_key: ingest_bronze
+          notebook_task:
+            notebook_path: ../notebooks/02_bronze_ingestion.ipynb
+            base_parameters:
+              CATALOG: "{{job.parameters.catalog}}"
+              ENVIRONMENT: "{{job.parameters.env}}"
+              BATCH_ID: "{{job.parameters.batch_id}}"
+          timeout_seconds: 3600
+          max_retries: 1
+          min_retry_interval_millis: 60000
+        - task_key: silver_transform
+          depends_on:
+            - task_key: ingest_bronze
+          notebook_task:
+            notebook_path: ../notebooks/03_silver_quality.ipynb
+            base_parameters:
+              CATALOG: "{{job.parameters.catalog}}"
+              AS_OF_DATE: "{{job.parameters.as_of_date}}"
+              BATCH_ID: "{{job.parameters.batch_id}}"
+              SIMULATE_FAILURE: "{{job.parameters.simulate_failure}}"
+          timeout_seconds: 3600
+          # Serverless auto-optimization retries failed tasks by default; the retry would find
+          # the one-shot simulated-failure marker and succeed, defeating the drill. Disable it
+          # so silver_transform fails exactly once and downstream tasks stay skipped until repair.
+          disable_auto_optimization: true
+        - task_key: dq_gate
+          depends_on:
+            - task_key: silver_transform
+          notebook_task:
+            notebook_path: ../notebooks/dq_gate.ipynb
+            base_parameters:
+              CATALOG: "{{job.parameters.catalog}}"
+              BATCH_ID: "{{job.parameters.batch_id}}"
+              DQ_REJECT_THRESHOLD_PCT: "{{job.parameters.dq_reject_threshold_pct}}"
+          timeout_seconds: 900
+        - task_key: scd1_customer
+          depends_on:
+            - task_key: dq_gate
+          notebook_task:
+            notebook_path: ../notebooks/04_scd1_customer.ipynb
+            base_parameters:
+              CATALOG: "{{job.parameters.catalog}}"
+          timeout_seconds: 1800
+        - task_key: gold_build
+          depends_on:
+            - task_key: scd1_customer
+          notebook_task:
+            notebook_path: ../notebooks/05_gold_model.ipynb
+            base_parameters:
+              CATALOG: "{{job.parameters.catalog}}"
+              AS_OF_DATE: "{{job.parameters.as_of_date}}"
+          timeout_seconds: 3600
