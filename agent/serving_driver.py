@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 
 import mlflow
@@ -103,7 +104,8 @@ def _ensure_initialised():
 # Input handling - accept the agent schema, a bare message list or a string
 # ---------------------------------------------------------------------------
 _CONFIRM_RE = re.compile(
-    r"\b(confirm|confirmed|i confirm|i agree|proceed|go ahead)\b", re.I
+    r"\b(confirm|confirmed|i confirm|i agree|proceed|go ahead|haan|pakka|bilkul)\b",
+    re.I,
 )
 
 
@@ -178,11 +180,16 @@ EVIDENCE_LABELS = {
 
 
 # Context keys carried across turns so a confirmation message completes
-# the pending action in turn 2.
-_PRIOR_STATE_KEYS = (
-    "intents", "plan", "customer_id", "booking_id", "pending_action",
-    "clarification_needed", "results",
-)
+# the pending action in turn 2.  Routing state (intents, plan, results) is
+# deliberately NOT carried: detect() re-runs for every request, otherwise the
+# assistant replays the previous turn's answer verbatim.
+_PRIOR_STATE_KEYS = ("customer_id", "booking_id", "pending_action")
+
+
+def _assistant_messages(text):
+    """ChatAgent-schema message list - every message needs a unique id
+    (the serving/agent framework validates messages[0].id)."""
+    return [{"id": str(uuid.uuid4()), "role": "assistant", "content": text or ""}]
 
 
 class TravelAssistantModel(mlflow.pyfunc.PythonModel):
@@ -192,7 +199,8 @@ class TravelAssistantModel(mlflow.pyfunc.PythonModel):
         text, p = _extract(model_input, params)
         if not text or not str(text).strip():
             return {
-                "messages": [{"role": "assistant", "content": "Please type a question."}],
+                "messages": _assistant_messages("Please type a question."),
+                "finish_reason": "stop",
                 "custom_outputs": {
                     "answer": "Please type a question.",
                     "evidence": {},
@@ -231,9 +239,15 @@ class TravelAssistantModel(mlflow.pyfunc.PythonModel):
 
         answer = state.get("final_answer") or ""
         next_state = {k: state[k] for k in _PRIOR_STATE_KEYS if k in state}
+        # the pending action is offered for exactly one follow-up turn: it is
+        # dropped once the action was executed (SIMULATED) or when this turn
+        # was not the action request itself
+        if not state.get("confirmation_required"):
+            next_state.pop("pending_action", None)
 
         return {
-            "messages": [{"role": "assistant", "content": answer}],
+            "messages": _assistant_messages(answer),
+            "finish_reason": "stop",
             "custom_outputs": {
                 "answer": answer,
                 "evidence": evidence,
@@ -249,6 +263,26 @@ class TravelAssistantModel(mlflow.pyfunc.PythonModel):
                 "errors": state.get("errors") or [],
                 "trace_id": state.get("trace_id"),
             },
+        }
+
+    def predict_stream(self, context, model_input, params=None):
+        """ChatAgent streaming support: the LangGraph assistant produces its
+        answer in one piece, so stream it as a single content chunk followed
+        by a final chunk that carries the finish reason and the run's
+        custom outputs (evidence, agents, tools, confirmation flag)."""
+        result = self.predict(context, model_input, params)
+        out = result.get("custom_outputs") or {}
+        msg = (result.get("messages") or [{}])[-1]
+        text = msg.get("content") or ""
+        sid = str(uuid.uuid4())
+        if text:
+            yield {
+                "delta": {"id": sid, "role": "assistant", "content": text},
+            }
+        yield {
+            "delta": {"id": sid, "role": "assistant", "content": ""},
+            "finish_reason": "stop",
+            "custom_outputs": out,
         }
 
 

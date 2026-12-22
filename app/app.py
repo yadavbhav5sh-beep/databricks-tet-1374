@@ -37,8 +37,11 @@ EVIDENCE_LABELS = {
 def workspace_client() -> WorkspaceClient:
     """Authenticates as the app's service principal (credentials are injected
     by the Databricks Apps runtime - nothing is stored in this file). The
-    timeout is long because the multi-agent answer can take several minutes."""
-    return WorkspaceClient(config=Config(timeout=600))
+    timeouts are long because the multi-agent answer can take several minutes
+    (http_timeout_seconds / retry_timeout_seconds are the effective fields;
+    the legacy 'timeout' kwarg is ignored by the SDK)."""
+    return WorkspaceClient(config=Config(
+        http_timeout_seconds=900, retry_timeout_seconds=900))
 
 
 def endpoint_url() -> str:

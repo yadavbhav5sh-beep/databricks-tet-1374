@@ -38,6 +38,7 @@ Guardrails:
 """
 from __future__ import annotations
 
+import datetime
 import html
 import json
 import operator
@@ -197,6 +198,24 @@ def detect(request_text):
             clause,
         ):
             action_clause = True
+    # -- an explicitly signalled intention to cancel ("Customer 12 is considering
+    #    cancelling booking 401 ... would cancel on 21 December 2026") counts as an
+    #    action even though the sentence contains 'is considering', which the
+    #    question-word exclusion above would otherwise swallow.
+    if re.search(
+        r"\b(considering|consider|wants? to|want to|plans? to|plan to|would like to|"
+        r"likes? to|would|will|intends? to|intending to|going to)\s+(to\s+)?cancel",
+        t,
+    ) or re.search(r"\bwould cancel\b", t):
+        action_clause = True
+    # Hinglish intention/imperative phrasings ("booking 401 cancel karni hai",
+    # "meri booking cancel karo", "refund chahiye") count as action requests too.
+    if re.search(
+        r"\b(cancel|refund|reschedule|change)\w*\s+(karna|karni|karani|karo|kardo|karana|"
+        r"karani|dijiye|kijiye|chahiye)",
+        t,
+    ):
+        action_clause = True
     if action_clause:
         intents.append("action")
         if re.search(r"\bcancel", t):
@@ -207,23 +226,37 @@ def detect(request_text):
             pending_action = "CHANGE_BOOKING"
 
     # -- booking / payment lookup
-    if booking_id is not None or re.search(r"\bmy booking\b|\bbooking details?\b|\bpayment\b|\bhow much\b|\bstatus\b", t):
+    if booking_id is not None or re.search(r"\bmy booking\b|\bbooking details?\b|\bpayment\b|\bhow much\b|\bstatus\b|\b(meri|apni|hamari|mera|apna)\s+booking\b|\bbooking\s+(dikhao|dikha|dikhaiye|batao|bata|bataiye|chahiye|ki\s+jaankari|ki\s+jankari)", t):
         intents.append("booking_lookup")
 
     # -- policy / knowledge question
     if re.search(
         r"\b(policy|policies|cancel|cancell|refund|change|charge|fee|notice|check-?in|"
-        r"check-?out|free|deposit|faq|allow|allowed|pets?|visa|terms|dates?)\b",
+        r"check-?out|free|deposit|faq|allow|allowed|pets?|visa|terms|dates?|"
+        r"niyam|niyamon|kanoon|shart|sharton)\b",
         t,
     ):
         intents.append("policy")
 
-    # -- current public information
+    # -- alternative destinations / packages recommendation (internal guidelines +
+    #    gold data + current public information, combined in the recommendation)
+    if (
+        re.search(r"\balternativ\w+", t)
+        or re.search(r"\bother (destinations?|packages?|options?|places?)\b", t)
+        or re.search(r"\b(koi\s+aur|koi\s+dusra|dusre|doosre|anya)\s+(destination|jagah|package|sthan)", t)
+        or (
+            re.search(r"\b(suggest|recommend)", t)
+            and re.search(r"\b(destinations?|packages?|options?)\b", t)
+        )
+    ):
+        intents.append("alternatives")
+
+    # -- current public information (also required for alternatives recommendations)
     if re.search(
         r"\b(latest|current|recent|news|weather|events?|advisory|outbreak|"
         r"public information|what'?s happening|right now)\b",
         t,
-    ):
+    ) or "alternatives" in intents:
         intents.append("research")
 
     # -- aggregate business question / alternative destinations (not personal)
@@ -238,6 +271,12 @@ def detect(request_text):
         and "my booking" not in t
     ):
         intents.append("aggregate")
+
+    # -- graceful fallback: a request that matched NO capability (e.g. a greeting
+    #    or an out-of-domain question) is still answered from the internal
+    #    document store instead of returning an empty template.
+    if not intents:
+        intents.append("policy")
 
     # -- a personal booking/action request without BOTH ids cannot be served
     clarification_needed = (
@@ -376,7 +415,7 @@ def retrieve_policy(question, k=TOP_K):
 
 
 @mlflow.trace(name="tool:wikipedia_search", span_type="TOOL")
-def wikipedia_search(query, limit=3):
+def wikipedia_search(query, limit=5):
     """Wikipedia search (public information) - used only when current public
     information is needed."""
     r = requests.get(
@@ -463,6 +502,29 @@ def supervisor_node(state: AgentState):
         customer_id, booking_id, intents, pending_action, needs_clarification, plan = detect(
             state["request"]
         )
+        # conversation context: when this turn's text does not mention fresh
+        # ids (e.g. an explicit confirmation turn like "I confirm the
+        # cancellation"), fall back to the ids already known in this chat -
+        # but ONLY for personal booking/action requests; aggregate, policy,
+        # alternatives and research questions must not inherit booking ids
+        personal = (
+            "booking_lookup" in intents or "action" in intents
+            or bool(state.get("confirmed"))
+        )
+        if customer_id is None and personal:
+            customer_id = state.get("customer_id")
+        if booking_id is None and personal:
+            booking_id = state.get("booking_id")
+        # keep the pending action being confirmed when the confirm text has
+        # no action clause of its own
+        if (
+            pending_action is None
+            and state.get("confirmed")
+            and state.get("pending_action")
+        ):
+            pending_action = state.get("pending_action")
+        if needs_clarification and customer_id is not None and booking_id is not None:
+            needs_clarification = False
         updates.update({
             "customer_id": customer_id,
             "booking_id": booking_id,
@@ -511,22 +573,81 @@ QUESTION: {q}"""
 
 _gold_schema_cache = None
 
+# the 20 gold objects the agent is allowed to query (same list the model
+# logging requests grants for) - used to describe the schema to the SQL LLM
+_GOLD_OBJECTS = [
+    "dim_customer", "dim_date", "dim_destination", "dim_hotel", "dim_supplier",
+    "fact_booking", "fact_booking_item", "fact_payment", "fact_review",
+    "kpi_as_of_date", "kpi_definitions",
+    "v_total_bookings", "v_booked_revenue", "v_avg_booking_value",
+    "v_cancellation_rate", "v_cash_collected", "v_refunds_paid",
+    "v_outstanding_balance", "v_avg_rating", "v_supplier_contribution",
+]
+
 
 def gold_schema_description():
-    """One-line-per-table description of the gold schema, cached, for the SQL-writing LLM."""
+    """One-line-per-table description of the gold schema, cached, for the SQL-writing LLM.
+
+    Built from catalog metadata via spark.table(...).schema, NOT from
+    {catalog}.information_schema: on serverless compute a catalog-scoped
+    information_schema query is planned against the SYSTEM catalog, and a
+    fresh serving-endpoint service principal has no USE CATALOG on system
+    (it only carries the grants for the gold objects themselves).  Table
+    metadata reads need no such grant, so this works for every future
+    endpoint config version without extra permissions."""
     global _gold_schema_cache
     if _gold_schema_cache is None:
-        rows = _spark.sql(
-            f"""SELECT table_name,
-                      concat_ws(', ', collect_list(concat(column_name, ' ', data_type))) AS cols
-               FROM {CATALOG}.information_schema.columns
-               WHERE table_schema = 'gold'
-               GROUP BY table_name ORDER BY table_name"""
-        ).collect()
-        _gold_schema_cache = "\n".join(
-            f"{GOLD_SCHEMA}.{r['table_name']} ({r['cols']})" for r in rows
-        )
+        parts = []
+        for obj in _GOLD_OBJECTS:
+            try:
+                fields = _spark.table(f"{GOLD_SCHEMA}.{obj}").schema.fields
+                cols = ", ".join(
+                    f"{f.name} {f.dataType.simpleString()}" for f in fields
+                )
+                parts.append(f"{GOLD_SCHEMA}.{obj} ({cols})")
+            except Exception as e:
+                parts.append(f"{GOLD_SCHEMA}.{obj} (schema unavailable: {str(e)[:80]})")
+        _gold_schema_cache = "\n".join(parts)
     return _gold_schema_cache
+
+
+def _alternatives_sql(destination=None):
+    """Deterministic read-only gold query for alternative destinations: packages
+    offered, hotels, average rating and review count, excluding the current
+    destination.  Validated by the gold_sql tool like every other query."""
+    where = ""
+    if destination:
+        safe = str(destination).replace("'", "''")
+        where = f"\nWHERE r.destination_name <> '{safe}'"
+    return f"""
+WITH rtg AS (
+  SELECT d.destination_name, ROUND(AVG(fr.rating), 2) AS avg_rating, COUNT(*) AS review_count
+  FROM {GOLD_SCHEMA}.fact_review fr
+  JOIN {GOLD_SCHEMA}.dim_destination d ON d.destination_sk = fr.destination_sk
+  GROUP BY d.destination_name
+),
+pkg AS (
+  SELECT d.destination_name, COUNT(DISTINCT bi.product_name) AS packages
+  FROM {GOLD_SCHEMA}.fact_booking_item bi
+  JOIN {GOLD_SCHEMA}.fact_booking fb ON bi.booking_sk = fb.booking_sk
+  JOIN {GOLD_SCHEMA}.dim_destination d ON d.destination_sk = fb.destination_sk
+  WHERE bi.product_type = 'Package'
+  GROUP BY d.destination_name
+),
+htl AS (
+  SELECT destination_name, COUNT(*) AS hotels
+  FROM {GOLD_SCHEMA}.dim_hotel
+  GROUP BY destination_name
+)
+SELECT r.destination_name AS destination,
+       COALESCE(p.packages, 0) AS packages_offered,
+       COALESCE(h.hotels, 0) AS hotels,
+       r.avg_rating, r.review_count
+FROM rtg r
+LEFT JOIN pkg p ON p.destination_name = r.destination_name
+LEFT JOIN htl h ON h.destination_name = r.destination_name{where}
+ORDER BY r.avg_rating DESC, r.review_count DESC
+"""
 
 
 def _fmt_booking(b, p):
@@ -536,6 +657,11 @@ def _fmt_booking(b, p):
         except Exception:
             return f"{v}"
 
+    lines_txt = "; ".join(
+        f"{l.get('product_type')} {l.get('product_name')} (service date {l.get('service_start_date')}, "
+        f"rate {l.get('rate_type') or 'n/a'}, value {money(l.get('net_amount'))})"
+        for l in (b.get("lines") or [])
+    )
     return "\n".join([
         f"Booking {b['booking_id']} (customer {b['customer_id']}, personal details masked)",
         f"Destination: {b['destination']}; booking type {b['booking_type']} (via {b['booking_channel']}); "
@@ -543,9 +669,13 @@ def _fmt_booking(b, p):
         f"Booked on {b['booking_date']}; travel date {b['travel_date']}.",
         f"{b['line_count']} booking line(s); total value {money(b['total_amount'])}; "
         f"rate type(s): {b['rate_types']}.",
-        f"Payments: {p['payment_count']} payment(s) via {p['payment_methods']} - paid {money(p['total_paid'])}, "
-        f"refunded {money(p['total_refunded'])}, first payment {p['first_payment_date']}; "
-        f"payment status {p['payment_statuses']}.",
+        "Lines: " + (lines_txt if lines_txt else "(no line detail returned)"),
+        f"Payments: {p.get('successful_payment_count', p['payment_count'])} successful payment(s) via "
+        f"{p['payment_methods']} totalling {money(p['total_paid'])} (failed attempts: "
+        f"{p.get('failed_attempts', 0)} - excluded from collected); refunded {money(p['total_refunded'])}; "
+        f"first payment {p['first_payment_date']}.",
+        f"Outstanding balance: {money(p.get('outstanding_balance', 0))} (booking value "
+        f"{money(p.get('booking_value', b['total_amount']))} less successfully collected).",
     ])
 
 
@@ -622,6 +752,30 @@ def analytics_node(state: AgentState):
         res = {"skipped": "booking ID and customer ID are required before any TravelCo booking data can be shown"}
         msgs.append({"role": "analytics", "content": res["skipped"]})
 
+    # ---- alternatives recommendation data (packages, hotels, ratings from gold),
+    #      runs alongside the personal lookup / aggregate answer when the request
+    #      asks for alternative destinations or packages
+    if "alternatives" in intents:
+        dest = (res.get("booking") or {}).get("destination")
+        try:
+            out = gold_sql(_alternatives_sql(dest))
+            res["alternatives"] = out
+            tool_calls.append({"agent": "analytics", "tool": "gold_sql",
+                               "args": {"purpose": "alternative destinations: packages, hotels, ratings",
+                                        "excluded_destination": dest}, "ok": True})
+            evidence.append({
+                "tag": "internal_data",
+                "source": (f"read-only SQL tool restricted to {GOLD_SCHEMA}: alternative "
+                           "destinations - packages offered, hotels, average rating, "
+                           "review count (current destination excluded)"),
+                "content": mask_pii(json.dumps(out["rows"], default=str))[:800],
+            })
+            msgs.append({"role": "analytics",
+                         "content": mask_pii(f"alternatives query returned {out['n_rows']} destination(s) from {GOLD_SCHEMA}")})
+        except Exception as e:
+            errors.append(f"alternatives query failed: {e}")
+            res["alternatives_error"] = str(e)[:300]
+
     return {"results": {"analytics": res}, "evidence": evidence,
             "messages": msgs, "tool_calls": tool_calls, "errors": errors}
 
@@ -644,9 +798,10 @@ def _policy_question(state):
     pa = state.get("pending_action")
     req = state["request"] or ""
     if pa == "CANCEL_BOOKING" or (pa is None and re.search(r"cancel|cancell", req, re.I) and not re.search(r"right|faq says", req, re.I)):
-        return ("What are the cancellation rules and charges for hotel rooms - when is a "
-                "cancellation free of charge, and what is charged for Refundable and "
-                "Non-refundable rates? How is the refund calculated?")
+        return ("What are the cancellation rules and charges for each kind of booking line - "
+                "hotel rooms (Refundable and Non-refundable rates), packages and activities - "
+                "when is a cancellation free of charge, how are the total cancellation charge "
+                "and the refund calculated, and when are approved refunds initiated and paid?")
     if pa == "CHANGE_BOOKING" or (pa is None and re.search(r"change\s+(the\s+)?(travel\s+)?dates?|change my dates", req, re.I)):
         return "Can a customer change the travel dates of a confirmed booking, and under what conditions and charges?"
     if pa == "REQUEST_REFUND":
@@ -694,6 +849,63 @@ def knowledge_node(state: AgentState):
     except Exception as e:
         errors.append(f"knowledge agent failed: {e}")
         res = {"error": str(e)}
+
+    # ---- second retrieval when alternatives are requested: the internal
+    #      destination guidelines used for the recommendation
+    if "alternatives" in (state.get("intents") or []):
+        try:
+            gq = ("Which alternative destinations does TravelCo's destination guidelines "
+                  "recommend when a customer changes travel plans, and what are the best "
+                  "months, traveller types and products for each destination?")
+            gpassages = retrieve_policy(gq)
+            tool_calls.append({"agent": "knowledge",
+                               "tool": f"retrieve_policy (Vector Search on {VS_INDEX_NAME})",
+                               "args": {"question": mask_pii(gq), "k": TOP_K},
+                               "ok": bool(gpassages)})
+            ganswer = knowledge_llm(gq, gpassages)
+            for gp_ in gpassages:
+                evidence.append({
+                    "tag": "internal_policy",
+                    "source": f"[{gp_['doc_id']}, section {gp_['section']}] (similarity {float(gp_['score']):.2f})",
+                    "content": mask_pii(gp_["text"])[:500],
+                })
+            res["guidelines"] = {
+                "question": gq, "answer": ganswer,
+                "passages": [{"doc_id": gp_["doc_id"], "section": gp_["section"],
+                              "score": float(gp_["score"])} for gp_ in gpassages],
+            }
+            msgs.append({"role": "knowledge", "content": mask_pii(ganswer)[:1500]})
+        except Exception as e:
+            errors.append(f"guidelines retrieval failed: {e}")
+            res["guidelines_error"] = str(e)[:300]
+
+    # ---- third retrieval for cancellation/refund requests: the refund timeline
+    if state.get("pending_action") in ("CANCEL_BOOKING", "REQUEST_REFUND"):
+        try:
+            tq = ("What is the refund timeline: when are approved refunds initiated "
+                  "after a cancellation is validated, and how long does the refund take "
+                  "to post to the original payment method (cards, UPI, wallets)?")
+            tpassages = retrieve_policy(tq)
+            tool_calls.append({"agent": "knowledge",
+                               "tool": f"retrieve_policy (Vector Search on {VS_INDEX_NAME})",
+                               "args": {"question": mask_pii(tq), "k": TOP_K},
+                               "ok": bool(tpassages)})
+            tanswer = knowledge_llm(tq, tpassages)
+            for tp_ in tpassages:
+                evidence.append({
+                    "tag": "internal_policy",
+                    "source": f"[{tp_['doc_id']}, section {tp_['section']}] (similarity {float(tp_['score']):.2f})",
+                    "content": mask_pii(tp_["text"])[:500],
+                })
+            res["refund_timeline"] = {
+                "question": tq, "answer": tanswer,
+                "passages": [{"doc_id": tp_["doc_id"], "section": tp_["section"],
+                              "score": float(tp_["score"])} for tp_ in tpassages],
+            }
+            msgs.append({"role": "knowledge", "content": mask_pii(tanswer)[:1500]})
+        except Exception as e:
+            errors.append(f"refund timeline retrieval failed: {e}")
+            res["refund_timeline_error"] = str(e)[:300]
     return {"results": {"knowledge": res}, "evidence": evidence,
             "messages": msgs, "tool_calls": tool_calls, "errors": errors}
 
@@ -715,7 +927,9 @@ def research_llm(query, wiki, web):
         "4. If nothing in the results is relevant, reply exactly: \"The search results do not "
         "contain an answer to this question.\" and briefly say what is missing.\n"
         "5. End with one line noting that public web information may be unofficial or out of "
-        "date, and to verify with official sources.\n\n"
+        "date, and to verify with official sources.\n"
+        "6. Where a search result shows a publication or update date, include that date in "
+        "its citation.\n\n"
         f"QUESTION: {query}\n\nSEARCH RESULTS:\n{results}"
     )
     return llm(prompt)
@@ -725,6 +939,16 @@ def _research_query(state):
     """Extract the current-public-information sub-question from the request
     (drop the personal booking/policy clauses) so the search tools get a clean query."""
     req = state["request"] or ""
+    # alternatives recommendation: research the current public situation of the
+    # candidate destinations returned by the gold alternatives query
+    if "alternatives" in (state.get("intents") or []):
+        an = ((state.get("results") or {}).get("analytics") or {})
+        rows = ((an.get("alternatives") or {}).get("rows")) or []
+        dests = [str(r.get("destination")) for r in rows[:3] if r.get("destination")]
+        if dests:
+            return ("latest current public travel information for tourists visiting "
+                    + ", ".join(dests) + ": climate and best months to visit, major "
+                    "events and festivals, and visa and entry requirements")
     clauses = re.split(r"[,;.?\n]+", req)
     keep = [c for c in clauses if re.search(
         r"\b(latest|current|recent|news|weather|events?|advisory|outbreak|public|"
@@ -740,20 +964,34 @@ def research_node(state: AgentState):
     query = _research_query(state)
     res = {}
     try:
-        wiki = wikipedia_search(query)
+        # alternatives recommendation: one focused search per candidate destination
+        queries = [query]
+        if "alternatives" in (state.get("intents") or []):
+            an = ((state.get("results") or {}).get("analytics") or {})
+            rows = ((an.get("alternatives") or {}).get("rows")) or []
+            dests = [str(r.get("destination")) for r in rows[:3] if r.get("destination")]
+            if dests:
+                queries = [
+                    f"{d} for tourists: climate and best months to visit, major events "
+                    f"and festivals, and visa and entry requirements" for d in dests
+                ]
+        wiki, web = [], []
+        for qq in queries:
+            wiki += wikipedia_search(qq)
+            web += web_search(qq)
         tool_calls.append({"agent": "research", "tool": "wikipedia_search",
-                           "args": {"query": mask_pii(query)}, "ok": bool(wiki)})
-        web = web_search(query)
+                           "args": {"queries": [mask_pii(q) for q in queries]}, "ok": bool(wiki)})
         tool_calls.append({"agent": "research", "tool": "web_search",
-                           "args": {"query": mask_pii(query)}, "ok": bool(web)})
-        answer = research_llm(query, wiki, web)
+                           "args": {"queries": [mask_pii(q) for q in queries]}, "ok": bool(web)})
+        answer = research_llm(" / ".join(queries), wiki, web)
         for r in (wiki + web)[:6]:
             evidence.append({
                 "tag": "external_research",
                 "source": r["source"],
                 "content": mask_pii(f"{r['title']} - {r['snippet']}")[:500],
             })
-        res = {"query": query, "wiki": wiki, "web": web, "answer": answer}
+        res = {"query": query, "wiki": wiki, "web": web, "answer": answer,
+               "retrieved_on": datetime.date.today().isoformat()}
         msgs.append({"role": "research", "content": mask_pii(answer)[:1500]})
     except Exception as e:
         errors.append(f"research agent failed: {e}")
@@ -807,6 +1045,53 @@ def execute_action_node(state: AgentState):
 # ---------------------------------------------------------------------------
 # Response synthesis (labelled sections, references, explicit uncertainty)
 # ---------------------------------------------------------------------------
+_ESTIMATE_PROMPT = """You compute an ESTIMATE of the cancellation charge and the refund for a TravelCo booking.
+Use ONLY the booking facts and the policy text below - never outside knowledge.
+BOOKING FACTS (Unity Catalog functions over the gold warehouse):
+{facts}
+INTERNAL POLICY (authoritative; FAQ values that conflict with it do not apply):
+{policy}
+Requested cancellation date: {cancel_date}
+Rules:
+1. Apply the policy rules per booking line: rooms by rate type and notice before check-in, packages by notice before package start, activities by notice before the activity date.
+2. Total cancellation charge = the sum of the per-line charges. Refund = total amount successfully collected (failed attempts are never refunded) minus the total cancellation charge, never less than zero.
+3. Show the per-line calculation, then the total charge and the refund.
+4. Cite the policy sections used for each rule as [doc_id, section].
+5. State the refund timeline (when approved refunds are initiated and typical posting times).
+6. Label every figure clearly as an ESTIMATE and end with one sentence on what could change the final numbers.
+Return the estimate only."""
+
+_ALTERNATIVES_PROMPT = """You are TravelCo's assistant. Combine THREE evidence types to suggest suitable
+alternative destinations or packages for a customer who is cancelling a trip
+(planned travel month: {travel_month}).
+1) Internal destination guidelines (authoritative for TravelCo preferences):
+{guidelines}
+2) TravelCo gold data (packages offered, hotels, average rating, review count per destination):
+{gold_rows}
+3) External research (current public information):
+{research}
+Rules:
+1. Suggest 2-3 destinations or packages, each justified by all evidence types that support it.
+2. For each suggestion keep the evidence types separate: cite guideline sections as [doc_id, section], gold figures as (gold data), and public sources as [source: ...].
+3. Do not invent facts beyond the three inputs.
+4. End with one line on what should be verified before rebooking.
+Return the recommendation only."""
+
+_MONTHS = {m.lower(): i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July", "August",
+     "September", "October", "November", "December"], 1)}
+
+
+def _cancel_date(request_text):
+    """Extract a stated cancellation date ('would cancel on 21 December 2026')."""
+    m = re.search(r"cancel\w*\s+on\s+(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})", request_text or "", re.I)
+    if m:
+        mo = _MONTHS.get(m.group(2).lower())
+        if mo:
+            return f"{int(m.group(3)):04d}-{mo:02d}-{int(m.group(1)):02d}"
+    return None
+
+
 @mlflow.trace(name="synthesize_response", span_type="CHAIN")
 def synthesize_node(state: AgentState):
     results = state.get("results") or {}
@@ -867,6 +1152,14 @@ def synthesize_node(state: AgentState):
             "s.1) applies and the conflict is disclosed; if the documents do not contain the "
             "answer, that is stated explicitly.",
         ]
+        tl = kn.get("refund_timeline") or {}
+        if tl.get("answer"):
+            lines += [
+                "Refund timeline (internal documents):",
+                tl["answer"],
+                "References: retrieved passages from TravelCo's internal document store "
+                "(cited inline as [doc_id, section]; see the Evidence list of this run).",
+            ]
     else:
         lines.append("No internal-document question was detected for this request.")
     parts.append("\n".join(lines))
@@ -876,14 +1169,96 @@ def synthesize_node(state: AgentState):
     if rs.get("answer"):
         lines += [
             rs["answer"],
-            "References: public web sources cited inline (Wikipedia / web search); see the "
-            "Evidence list of this run.",
+            "References: public web sources cited inline (Wikipedia / web search; retrieved "
+            + str(rs.get("retrieved_on") or "n/a") + "); see the Evidence list of this run.",
             "Uncertainty: public information can be unofficial or out of date; verify with "
             "official sources before relying on it.",
         ]
     else:
         lines.append("Not needed for this request - no external research tools were called.")
     parts.append("\n".join(lines))
+
+    # -- helpful pointer when only the knowledge agent could run (a greeting or a
+    #    request outside the assistant's detected capabilities)
+    if not an and not rs and not state.get("pending_action"):
+        parts.append(
+            "What else I can do: quote a **booking ID + customer ID** for booking and "
+            "payment facts; ask to **cancel a booking** (the impact is shown first and "
+            "explicit confirmation is required before a SIMULATED request); or ask for "
+            "**alternative destinations** combining internal guidelines, gold data and "
+            "public research."
+        )
+
+    # ---- Estimated cancellation charge and refund (clearly labelled ESTIMATE)
+    if (
+        state.get("pending_action") == "CANCEL_BOOKING"
+        and an.get("booking") is not None
+        and an.get("payment") is not None
+        and kn.get("answer")
+        and (results.get("action") or {}).get("status") != "SIMULATED"
+    ):
+        try:
+            tl = (kn.get("refund_timeline") or {}).get("answer") or ""
+            est = llm(_ESTIMATE_PROMPT.format(
+                facts=an.get("text") or "",
+                policy=(kn.get("answer") or "")
+                       + ("\n\nRefund timeline (internal documents):\n" + tl if tl else ""),
+                cancel_date=_cancel_date(state.get("request")) or "(not stated in the request)",
+            ))
+            parts.append("\n".join([
+                "## Estimated cancellation charge and refund (ESTIMATE)",
+                est,
+                "References: booking and payment facts from the Unity Catalog functions "
+                "dev.ops.get_booking_facts and dev.ops.get_payment_facts (gold warehouse); "
+                "policy rules cited inline as [doc_id, section].",
+                "Uncertainty: an ESTIMATE computed from the current gold build and the "
+                "retrieved policy text; the service team validates the final charge before "
+                "any refund is initiated.",
+            ]))
+        except Exception as e:
+            parts.append("## Estimated cancellation charge and refund (ESTIMATE)\n"
+                         "The estimate could not be computed: " + str(e)[:200])
+
+    # ---- Suggested alternatives: guidelines + gold data + external research,
+    #      each evidence type kept separate with its own references
+    alt = an.get("alternatives") or {}
+    gl = kn.get("guidelines") or {}
+    if alt.get("rows") or gl.get("answer") or rs.get("answer"):
+        alines = ["## Suggested alternatives (recommendation)"]
+        try:
+            td = str(((an.get("booking") or {}).get("travel_date")) or "")
+            travel_month = td[:7] or "the customer's planned travel month"
+            rec = llm(_ALTERNATIVES_PROMPT.format(
+                travel_month=travel_month,
+                guidelines=(gl.get("answer") or "(not available)")[:2000],
+                gold_rows=json.dumps(alt.get("rows") or [], default=str)[:1200],
+                research=(rs.get("answer") or "(not available)")[:2000],
+            ))
+            alines += [rec]
+        except Exception:
+            pass
+        if gl.get("answer"):
+            alines += [
+                "From TravelCo's internal destination guidelines:",
+                gl["answer"],
+                "References: internal guideline passages retrieved from the RAG store "
+                "([doc_id, section]; see the Evidence list of this run).",
+            ]
+        if alt.get("rows"):
+            alines += [
+                "From TravelCo gold data (packages offered, hotels, ratings):",
+                json.dumps(alt["rows"], default=str)[:1500],
+                "References: read-only SQL over dev.gold (fact_review, fact_booking_item, "
+                "fact_booking, dim_hotel, dim_destination) - current gold build.",
+                "Uncertainty: figures reflect the bookings and reviews in the current gold build.",
+            ]
+        if rs.get("answer"):
+            alines += [
+                "From external research (retrieved " + str(rs.get("retrieved_on") or "n/a") + "):",
+                rs["answer"],
+                "References: public web sources cited inline; see the Evidence list of this run.",
+            ]
+        parts.append("\n".join(alines))
 
     # ---- Requested action: impact + explicit confirmation (never auto-execute)
     confirmation_required = False
@@ -959,18 +1334,19 @@ def run_request(user_text, confirmed=False, prior_state=None, scenario=""):
     if _graph is None:
         raise RuntimeError("agent not initialised - call agent.init(spark) first")
     prior = prior_state or {}
+    # NOTE: prior_state carries ONLY the conversation's confirmation context
+    # (booking/customer ids and a pending action).  Routing state (intents,
+    # plan, results) is NEVER carried across turns: detect() re-runs for every
+    # request so each question is planned and answered on its own merits -
+    # carrying results made the assistant replay the previous answer.
     init_state = {
         "messages": [{"role": "user", "content": mask_pii(user_text)}],
         "request": mask_pii(user_text),
         "scenario": scenario,
         "confirmed": confirmed,
-        "intents": list(prior.get("intents") or []),
-        "plan": list(prior.get("plan") or []),
         "customer_id": prior.get("customer_id"),
         "booking_id": prior.get("booking_id"),
         "pending_action": prior.get("pending_action"),
-        "clarification_needed": prior.get("clarification_needed", False),
-        "results": dict(prior.get("results") or {}),
     }
     final = _graph.invoke(init_state, config={"recursion_limit": 30})
     try:
