@@ -127,61 +127,15 @@ def _custom_outputs(resp) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Response rendering
+# Response rendering - the chat shows ONLY the assistant's answer (sources are
+# linked inline inside the answer). Errors and pending-action warnings are kept
+# because they need the user's attention.
 # ---------------------------------------------------------------------------
-def render_evidence(out):
-    evidence = out.get("evidence") or {}
-    labels = out.get("evidence_labels") or {}
-    if not evidence:
-        st.caption("(no sources were used for this answer)")
-        return
-    ordered = [t for t in EVIDENCE_ORDER if t in evidence] + [
-        t for t in evidence if t not in EVIDENCE_ORDER
-    ]
-    for tag in ordered:
-        items = evidence.get(tag) or []
-        label = labels.get(tag) or EVIDENCE_LABELS.get(tag, tag)
-        with st.expander(f"{label} - {len(items)} source(s)"):
-            for i, item in enumerate(items, 1):
-                st.markdown(f"**Source {i}:** `{item.get('source', '(unknown)')}`")
-                content = (item.get("content") or "").strip()
-                if content:
-                    st.caption(content[:700] + ("..." if len(content) > 700 else ""))
-
-
-def render_agents_tools(out):
-    agents = out.get("agents_used") or []
-    tools = out.get("tools_used") or []
-    tool_calls = out.get("tool_calls") or []
-    st.markdown(
-        "**Agents used:** "
-        + (", ".join(a for a in agents) if agents else "(none)")
-        + "\n\n**Tools used:** "
-        + (", ".join(f"`{t}`" for t in tools) if tools else "(none)")
-    )
-    if tool_calls:
-        with st.expander(f"Tool call details ({len(tool_calls)} calls)"):
-            rows = [
-                {
-                    "agent": tc.get("agent", ""),
-                    "tool": tc.get("tool", ""),
-                    "ok": "\u2705" if tc.get("ok") else "\u274c failed",
-                    "args": str(tc.get("args", ""))[:200],
-                }
-                for tc in tool_calls
-                if isinstance(tc, dict)
-            ]
-            st.table(rows)
-
-
 def render_status(out):
     errors = out.get("errors") or []
     trace_id = out.get("trace_id")
-    if errors:
-        for e in errors:
-            st.error(f"A tool/agent reported a problem: {str(e)[:500]}")
-    else:
-        st.success("\u2705 Response completed - all agents and tools finished successfully.")
+    for e in errors:
+        st.error(f"A tool/agent reported a problem: {str(e)[:500]}")
     if out.get("confirmation_required"):
         st.warning(
             "\u270b An action (cancellation / refund / change) is pending. TravelCo "
@@ -220,19 +174,16 @@ with st.sidebar:
                 "service principal - no tokens are stored in the code.")
     st.divider()
     st.markdown(
-        "**What each answer shows**\n\n- the answer\n- sources grouped by evidence "
-        "type (Gold data / internal policy / external research)\n- agents and tools "
-        "used\n- status and error messages"
+        "**What each answer shows**\n\n- the assistant's answer to your question "
+        "(sources are linked inline inside the answer)\n- error messages, if anything "
+        "went wrong"
     )
 
 for msg in st.session_state.history:
     with st.chat_message(msg["role"]):
         if msg["role"] == "assistant":
             st.markdown(msg.get("answer", ""))
-            out = msg.get("out", {})
-            render_evidence(out)
-            render_agents_tools(out)
-            render_status(out)
+            render_status(msg.get("out", {}))
         else:
             st.markdown(msg["text"])
 
@@ -272,8 +223,6 @@ if question:
             st.session_state.prior_state = out.get("prior_state") or {}
             st.session_state.pending_action = out.get("pending_action")
             st.markdown(answer or "*(empty response)*")
-            render_evidence(out)
-            render_agents_tools(out)
             render_status(out)
             st.session_state.history.append(
                 {"role": "assistant", "answer": answer, "out": out}

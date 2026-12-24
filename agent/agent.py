@@ -42,8 +42,10 @@ import datetime
 import html
 import json
 import operator
+import os
 import re
 from typing import Annotated, Optional, TypedDict
+from urllib.parse import unquote
 
 import mlflow
 import requests
@@ -251,12 +253,27 @@ def detect(request_text):
     ):
         intents.append("alternatives")
 
-    # -- current public information (also required for alternatives recommendations)
-    if re.search(
-        r"\b(latest|current|recent|news|weather|events?|advisory|outbreak|"
-        r"public information|what'?s happening|right now)\b",
-        t,
-    ) or "alternatives" in intents:
+    # -- current public information (also required for alternatives
+    #    recommendations).  Public-figure / general-knowledge questions ("who is
+    #    ms dhoni") and travel-place questions ("best place to travel in jaipur")
+    #    also need web research - but never on top of a personal booking request.
+    public_figure = re.search(r"\b(who|whom)\s+(is|was|are|were)\b", t) or re.search(
+        r"\b(tell\s+me\s+about|information\s+about|biography|wikipedia)\b", t)
+    travel_places = re.search(
+        r"\b(best|top|good|famous|popular|must[- ]see|attractions?|sights?|"
+        r"things?\s+to\s+(do|see|visit)|places?\s+to\s+(visit|see|travel|go|eat)|"
+        r"visit|tourism|tourist)\b", t)
+    personal_req = ("booking_lookup" in intents or "action" in intents)
+    if (
+        re.search(
+            r"\b(latest|current|recent|news|weather|events?|advisory|outbreak|"
+            r"public information|what'?s happening|right now)\b",
+            t,
+        )
+        or "alternatives" in intents
+        or (public_figure and not personal_req)
+        or (travel_places and not personal_req)
+    ):
         intents.append("research")
 
     # -- aggregate business question / alternative destinations (not personal)
@@ -272,11 +289,18 @@ def detect(request_text):
     ):
         intents.append("aggregate")
 
-    # -- graceful fallback: a request that matched NO capability (e.g. a greeting
-    #    or an out-of-domain question) is still answered from the internal
-    #    document store instead of returning an empty template.
+    # -- graceful fallback: a request that matched NO capability is answered from
+    #    the internal document store; a general-knowledge question (who/what/
+    #    where/when/why/how, Hinglish kya/kaun/kahan) goes to web research instead.
     if not intents:
-        intents.append("policy")
+        if re.search(
+            r"\b(who|what|where|when|why|how|which|whom|tell)\b"
+            r"|\b(kya|kaun|kahan|kab|kyun|kaise|batao|bata)\b",
+            t,
+        ):
+            intents.append("research")
+        else:
+            intents.append("policy")
 
     # -- a personal booking/action request without BOTH ids cannot be served
     clarification_needed = (
@@ -385,7 +409,13 @@ def gold_sql(query):
     if not re.search(r"(?i)\blimit\b", q):
         q = q + f"\nLIMIT {SQL_ROW_CAP}"
     pdf = _spark.sql(q).toPandas()
-    rows = json.loads(mask_pii(pdf.to_json(orient="records")))
+    # mask each cell individually - masking the serialized JSON would rewrite
+    # long digit sequences (surrogate keys, amounts) to [PHONE]/[CARD] inside
+    # the JSON and break the parse
+    rows = [
+        {k: (mask_pii(str(v)) if isinstance(v, str) else v) for k, v in rec.items()}
+        for rec in pdf.to_dict(orient="records")
+    ]
     return {"sql": query, "validated_sql": q, "rows": rows, "n_rows": len(rows)}
 
 
@@ -437,26 +467,141 @@ def wikipedia_search(query, limit=5):
     return out
 
 
+DDG_API_ENDPOINT = "https://api.duckduckgo.com/"   # official DuckDuckGo Instant Answer API
+
+
+def _ddg_api_search(query, limit):
+    """Primary backend: DuckDuckGo's official Instant Answer API (keyless,
+    format=json). Returns the abstract plus related-topic links with real URLs.
+    Every failure path just yields an empty list - the HTML fallback takes over."""
+    out = []
+    try:
+        r = requests.get(
+            DDG_API_ENDPOINT,
+            params={"q": query, "format": "json", "no_redirect": 1, "no_html": 1,
+                    "skip_disambig": 1},
+            headers={"User-Agent": "TravelCoAgent/1.0"},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return out
+        j = r.json()
+        if j.get("AbstractText") and j.get("AbstractURL"):
+            out.append({"source": j["AbstractURL"],
+                        "title": j.get("Heading") or "DuckDuckGo abstract",
+                        "snippet": j["AbstractText"]})
+
+        def _add(url, text):
+            clean = html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+            if url and clean and len(out) < limit:
+                out.append({"source": url, "title": clean[:120], "snippet": clean})
+
+        for it in (j.get("Results") or []):
+            _add(it.get("FirstURL"), it.get("Text"))
+        stack = list(j.get("RelatedTopics") or [])
+        while stack and len(out) < limit:
+            it = stack.pop(0)
+            if not isinstance(it, dict):
+                continue
+            if it.get("Topics"):
+                stack = list(it["Topics"]) + stack
+            else:
+                _add(it.get("FirstURL"), it.get("Text"))
+    except Exception:
+        pass
+    return out
+
+
+def _ddg_decode_url(u):
+    """DuckDuckGo wraps result links as /l/?uddg=<encoded> - return the real target."""
+    m = re.search(r"[?&]uddg=([^&]+)", u or "")
+    return unquote(m.group(1)) if m else (u or "")
+
+
+def _duckduckgo_search(query, limit):
+    """Keyless fallback: the DuckDuckGo HTML endpoint, then the lite endpoint.
+    Result links are decoded so the answer can cite the REAL source URL."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    def clean(x):
+        return html.unescape(re.sub(r"<[^>]+>", "", x or "")).strip()
+
+    out = []
+    try:
+        r = requests.post("https://html.duckduckgo.com/html/", data={"q": query},
+                          headers=headers, timeout=15)
+        if r.status_code == 200:
+            links = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S)
+            snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.S)
+            for (u, t), s in list(zip(links, snips))[:limit]:
+                out.append({"source": _ddg_decode_url(u), "title": clean(t),
+                            "snippet": clean(s)})
+    except Exception:
+        pass
+    if not out:
+        try:
+            r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": query},
+                              headers=headers, timeout=15)
+            if r.status_code == 200:
+                rows = (re.findall(r'href="([^"]+)"[^>]*class="result-link"[^>]*>(.*?)</a>',
+                                   r.text, re.S)
+                        or re.findall(r'href="([^"]+)"[^>]*rel="nofollow"[^>]*>(.*?)</a>',
+                                      r.text, re.S))
+                for u, t in rows[:limit]:
+                    out.append({"source": _ddg_decode_url(u), "title": clean(t),
+                                "snippet": ""})
+        except Exception:
+            pass
+    return out
+
+
+def _wttr_weather(query):
+    """Weather questions additionally get precise CURRENT conditions (temperature,
+    humidity, wind, today's forecast) from the free keyless wttr.in JSON API,
+    so the answer can carry exact numbers instead of vague climate text."""
+    if not re.search(r"(?i)\bweather\b", query or ""):
+        return []
+    place = re.sub(r"(?i)\b(current|latest|today'?s?|now|the|in|of)\b", " ", query)
+    place = re.sub(r"(?i)\bweather\b", " ", place).strip(" ?,.-")
+    if not place:
+        return []
+    try:
+        r = requests.get(f"https://wttr.in/{place.replace(' ', '+')}", params={"format": "j1"},
+                         headers={"User-Agent": "TravelCoAgent/1.0"}, timeout=15)
+        if r.status_code != 200:
+            return []
+        j = r.json()
+        cur = (j.get("current_condition") or [{}])[0]
+        fc = (j.get("weather") or [{}])[0]
+        hourly = fc.get("hourly") or [{}]
+        desc = ((cur.get("weatherDesc") or [{}])[0].get("value")) or ""
+        snippet = (
+            f"Current weather in {place}: {desc}. "
+            f"Temperature {cur.get('temp_C')}C / {cur.get('temp_F')}F, feels like "
+            f"{cur.get('FeelsLikeC')}C, humidity {cur.get('humidity')}%, wind "
+            f"{cur.get('windspeedKmph')} km/h {cur.get('winddir16Point')}. "
+            f"Today's forecast: min {fc.get('mintempC')}C, max {fc.get('maxtempC')}C, "
+            f"chance of rain {hourly[len(hourly) // 2].get('chanceofrain')}%."
+        )
+        return [{"source": f"https://wttr.in/{place.replace(' ', '_')}",
+                 "title": f"Current weather conditions for {place} (wttr.in)",
+                 "snippet": snippet}]
+    except Exception:
+        return []
+
+
 @mlflow.trace(name="tool:web_search", span_type="TOOL")
 def web_search(query, limit=5):
-    """Web search (DuckDuckGo HTML endpoint) - used only when current public
-    information is needed."""
-    r = requests.post(
-        "https://html.duckduckgo.com/html/",
-        data={"q": query},
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-        timeout=15,
-    )
-    out = []
-    if r.status_code == 200:
-        links = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S)
-        snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.S)
-
-        def clean(x):
-            return html.unescape(re.sub(r"<[^>]+>", "", x)).strip()
-
-        for (u, t), s in list(zip(links, snips))[:limit]:
-            out.append({"source": u, "title": clean(t), "snippet": clean(s)})
+    """Current public web information from DuckDuckGo - keyless, no API key
+    required. Primary: DuckDuckGo's official Instant Answer API; enriched with
+    the DuckDuckGo HTML results (links decoded to the real source URL) so the
+    answer can carry a full result list. Weather questions also get precise
+    current conditions from wttr.in."""
+    out = _ddg_api_search(query, limit)
+    if len(out) < limit:
+        seen = {o.get("source") for o in out}
+        out += [r for r in _duckduckgo_search(query, limit) if r.get("source") not in seen]
+    out = _wttr_weather(query) + out
     if not out:
         out.append({"source": "(web search)", "title": "No results returned",
                     "snippet": "The web search returned no usable results."})
@@ -915,21 +1060,23 @@ def knowledge_node(state: AgentState):
 # ---------------------------------------------------------------------------
 @mlflow.trace(name="tool:research_llm", span_type="TOOL")
 def research_llm(query, wiki, web):
-    results = json.dumps([{"source": r["source"], "title": r["title"], "snippet": r["snippet"]}
+    results = json.dumps([{"title": r["title"], "url": r["source"], "snippet": r["snippet"]}
                          for r in (wiki + web)], default=str)
     prompt = (
         f"You are TravelCo's Research Agent. Below are search results retrieved for a question.\n\n"
         "RULES:\n"
         "1. Answer ONLY from the SEARCH RESULTS below.\n"
-        "2. Support each statement with a citation of the form [source: <url or title>].\n"
-        "3. If the results partially answer the question, give the partial answer with citations "
+        "2. Start with a DIRECT, CONCISE answer to the question (1-3 sentences). Add detail "
+        "only where it is genuinely relevant to what was asked.\n"
+        "3. Cite every statement as a markdown link [title](url), using the exact url of the "
+        "search result it came from; when a result shows a publication or update date, "
+        "include that date in the citation.\n"
+        "4. Keep the answer focused on what was asked - no boilerplate, no unsolicited "
+        "advice or recommendations, no repeating the question.\n"
+        "5. If the results partially answer the question, give the partial answer with citations "
         "and state exactly what is missing.\n"
-        "4. If nothing in the results is relevant, reply exactly: \"The search results do not "
-        "contain an answer to this question.\" and briefly say what is missing.\n"
-        "5. End with one line noting that public web information may be unofficial or out of "
-        "date, and to verify with official sources.\n"
-        "6. Where a search result shows a publication or update date, include that date in "
-        "its citation.\n\n"
+        "6. If nothing in the results is relevant, reply exactly: \"The search results do not "
+        "contain an answer to this question.\" and briefly say what is missing.\n\n"
         f"QUESTION: {query}\n\nSEARCH RESULTS:\n{results}"
     )
     return llm(prompt)
@@ -1092,6 +1239,41 @@ def _cancel_date(request_text):
     return None
 
 
+def _rows_to_md(rows, max_rows=25):
+    """Render tool query results as a compact markdown table instead of raw JSON."""
+    rows = list(rows or [])
+    if not rows:
+        return "(no rows returned)"
+    cols = []
+    for r in rows:
+        for k in (r.keys() if isinstance(r, dict) else []):
+            if k not in cols:
+                cols.append(k)
+
+    def _cell(v):
+        if isinstance(v, float):
+            return f"{v:,.2f}"
+        return str(v)
+
+    lines = [
+        "| " + " | ".join(cols) + " |",
+        "|" + "|".join([" --- "] * len(cols)) + "|",
+    ]
+    lines += ["| " + " | ".join(_cell(r.get(c)) for c in cols) + " |" for r in rows[:max_rows]]
+    if len(rows) > max_rows:
+        lines.append(f"(and {len(rows) - max_rows} more rows)")
+    return "\n".join(lines)
+
+
+def _final_answer(text):
+    """Policy answers are generated as 'COMPARISON: ...' followed by
+    'FINAL ANSWER: ...' (markdown bold variants included) - the visible
+    answer keeps only the FINAL ANSWER part (the working COMPARISON stays
+    in messages/evidence)."""
+    m = re.search(r"(?is)\**\s*FINAL\s+ANSWER\s*\**\s*:?\s*(?=\S)(.+)$", text or "")
+    return m.group(1).strip() if m else (text or "")
+
+
 @mlflow.trace(name="synthesize_response", span_type="CHAIN")
 def synthesize_node(state: AgentState):
     results = state.get("results") or {}
@@ -1100,87 +1282,89 @@ def synthesize_node(state: AgentState):
     rs = results.get("research") or {}
     parts = []
 
-    # ---- Booking facts (TravelCo data)
-    lines = ["## Booking facts (TravelCo data)"]
+    # ---- Booking facts (TravelCo data) - shown ONLY when the analytics side
+    #      actually produced content (lookup, refusal, aggregate or error);
+    #      empty placeholder sections are never attached
     if an.get("refused"):
-        lines += [
+        parts.append("\n".join([
+            "## Booking facts (TravelCo data)",
             an["text"],
-            "References: dev.ops.get_booking_facts(booking, customer) returned NULL - the "
-            "Unity Catalog function itself enforces that the booking ID and the customer ID "
-            "belong together.",
-            "Uncertainty: none about the refusal - the lookup is deterministic; no booking "
-            "details are shown.",
-        ]
+        ]))
     elif an.get("text"):
-        lines += [
+        parts.append("\n".join([
+            "## Booking facts (TravelCo data)",
             an["text"],
-            "References: Unity Catalog functions dev.ops.get_booking_facts and "
-            "dev.ops.get_payment_facts over the gold warehouse (fact_booking, "
-            "fact_booking_item, fact_payment, dim_customer, dim_destination).",
-            "Uncertainty: figures are warehouse values from the current gold build; no numbers "
-            "outside these function results are included.",
-        ]
+            "References: dev.ops.get_booking_facts / dev.ops.get_payment_facts over the gold "
+            "warehouse (booking ownership verified by the UC function).",
+        ]))
     elif an.get("aggregate"):
-        lines += [
-            "Answered with the read-only SQL tool restricted to " + GOLD_SCHEMA + ":",
-            an["aggregate"]["validated_sql"],
-            "Rows:", json.dumps(an["aggregate"]["rows"], default=str)[:1500],
-            "References: dev.gold objects only (validated by the gold_sql tool).",
-            "Uncertainty: aggregate figures depend on the gold build as of the KPI as-of date.",
-        ]
+        parts.append("\n".join([
+            "## Booking facts (TravelCo data)",
+            _rows_to_md(an["aggregate"]["rows"]),
+            "References: dev.gold objects only (validated read-only SQL tool; figures are "
+            "as of the KPI as-of date).",
+        ]))
     elif an.get("aggregate_error"):
-        lines += ["The read-only SQL tool did not answer: " + str(an["aggregate_error"]),
-                  "Uncertainty: no gold data is shown because the query could not be validated."]
-    else:
-        lines += [
-            ("No TravelCo booking data was retrieved: please provide BOTH your customer ID "
-             "and the booking ID so TravelCo can verify the booking belongs to you.")
-            if state.get("clarification_needed")
-            else "No TravelCo booking data was required for this request."
-        ]
-    parts.append("\n".join(lines))
+        parts.append("\n".join([
+            "## Booking facts (TravelCo data)",
+            "The read-only SQL tool did not answer: " + str(an["aggregate_error"]),
+        ]))
+    elif state.get("clarification_needed"):
+        parts.append(
+            "## Booking facts (TravelCo data)\n"
+            "No TravelCo booking data was retrieved: please provide BOTH your customer ID "
+            "and the booking ID so TravelCo can verify the booking belongs to you."
+        )
 
-    # ---- Policy (internal documents)
-    lines = ["## Policy (internal documents)"]
-    if kn.get("answer"):
-        lines += [
-            kn["answer"],
-            "References: retrieved passages from TravelCo's internal document store "
-            "(cited inline as [doc_id, section]; see the Evidence list of this run).",
-            "Uncertainty: the answer comes only from the retrieved internal passages; where "
-            "passages conflict, the document precedence rule (POL-CXL-004 s.1 / POL-RFD-002 "
-            "s.1) applies and the conflict is disclosed; if the documents do not contain the "
-            "answer, that is stated explicitly.",
+    # ---- Policy (internal documents) - shown only when the knowledge agent ran.
+    #      When the documents do not contain the answer and no other agent
+    #      produced content, ONE clean polite refusal is shown instead of the
+    #      raw COMPARISON/FINAL ANSWER dump.
+    kn_fa = _final_answer(kn.get("answer") or "")
+    docs_lack_answer = bool(re.search(
+        r"(?i)documents\s+do\s+not\s+contain\s+an\s+answer",
+        re.sub(r"[*_`]", "", kn_fa[:300]),
+    ))
+    if (
+        kn.get("answer")
+        and docs_lack_answer
+        and not an
+        and not rs.get("answer")
+    ):
+        parts.append("\n".join([
+            "Sorry, I don't have the information to answer that.",
+            "",
+            "I can help with TravelCo **bookings and payments** (quote a booking ID + "
+            "customer ID), **cancellation / refund / date-change requests** (impact is "
+            "shown first and explicit confirmation is required), **internal policy "
+            "questions**, **business figures** (revenue, ratings, trends) and "
+            "**public travel research** (weather, best places, events, visa).",
+        ]))
+    elif kn.get("answer"):
+        lines = [
+            "## Policy (internal documents)",
+            kn_fa,
         ]
         tl = kn.get("refund_timeline") or {}
         if tl.get("answer"):
             lines += [
                 "Refund timeline (internal documents):",
-                tl["answer"],
-                "References: retrieved passages from TravelCo's internal document store "
-                "(cited inline as [doc_id, section]; see the Evidence list of this run).",
+                _final_answer(tl["answer"]),
             ]
-    else:
-        lines.append("No internal-document question was detected for this request.")
-    parts.append("\n".join(lines))
+        parts.append("\n".join(lines))
 
-    # ---- External research
-    lines = ["## External research"]
+    # ---- External research - shown only when the research agent ran
     if rs.get("answer"):
-        lines += [
+        parts.append("\n".join([
+            "## External research",
             rs["answer"],
-            "References: public web sources cited inline (Wikipedia / web search; retrieved "
-            + str(rs.get("retrieved_on") or "n/a") + "); see the Evidence list of this run.",
-            "Uncertainty: public information can be unofficial or out of date; verify with "
-            "official sources before relying on it.",
-        ]
-    else:
-        lines.append("Not needed for this request - no external research tools were called.")
-    parts.append("\n".join(lines))
+            "Sources: inline links above (retrieved " + str(rs.get("retrieved_on") or "n/a")
+            + "). Public information may be out of date - verify with official sources.",
+        ]))
 
     # -- helpful pointer when only the knowledge agent could run (a greeting or a
     #    request outside the assistant's detected capabilities)
-    if not an and not rs and not state.get("pending_action"):
+    if not parts and not rs and not state.get("pending_action"):
         parts.append(
             "What else I can do: quote a **booking ID + customer ID** for booking and "
             "payment facts; ask to **cancel a booking** (the impact is shown first and "
@@ -1223,7 +1407,11 @@ def synthesize_node(state: AgentState):
     #      each evidence type kept separate with its own references
     alt = an.get("alternatives") or {}
     gl = kn.get("guidelines") or {}
-    if alt.get("rows") or gl.get("answer") or rs.get("answer"):
+    # Suggested alternatives are appended ONLY when the user actually asked for
+    # alternatives - never bolted onto research-only answers such as weather questions
+    if "alternatives" in (state.get("intents") or []) and (
+        alt.get("rows") or gl.get("answer") or rs.get("answer")
+    ):
         alines = ["## Suggested alternatives (recommendation)"]
         try:
             td = str(((an.get("booking") or {}).get("travel_date")) or "")
